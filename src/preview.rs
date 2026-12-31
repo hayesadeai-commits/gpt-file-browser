@@ -10,11 +10,13 @@ use tao::event_loop::EventLoopProxy;
 /// Accept image MIME types or recognized extensions when MIME metadata is generic.
 pub fn supported(row: &FileRow) -> bool {
     row.mime.starts_with("image/")
-        || [
-            "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "avif",
-        ]
-        .iter()
-        .any(|ext| row.name.to_ascii_lowercase().ends_with(&format!(".{ext}")))
+        || row.name.rsplit_once('.').is_some_and(|(_, extension)| {
+            [
+                "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "avif",
+            ]
+            .iter()
+            .any(|ext| extension.eq_ignore_ascii_case(ext))
+        })
 }
 
 /// Fetch and rasterize one image asynchronously. full selects the larger hover

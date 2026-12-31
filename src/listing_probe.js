@@ -4,14 +4,14 @@
  */
 (async()=>{
   if(location.origin!=='https://chatgpt.com')throw Error('Open ChatGPT first');
-  const a=__PROBE_ARGS__,headers={Authorization:a.authorization};
+  const readJson=__READ_JSON__;
+  const a=__PROBE_ARGS__,headers={Authorization:a.authorization,'X-GPT-File-Browser':'1'};
   if(a.account)headers['ChatGPT-Account-ID']=a.account;
   async function request(url,body){
     for(let attempt=0;;attempt++){
       const response=await fetch(url,{method:body?'POST':'GET',credentials:'include',headers:body?{...headers,'Content-Type':'application/json'}:headers,body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(30000)});
       if([429,502,503,504].includes(response.status)&&attempt<3){await response.body?.cancel();await new Promise(r=>setTimeout(r,500*2**attempt));continue;}
-      const text=await response.text();if(text.length>2097152)throw Error('Listing too large');
-      let value=null;try{value=JSON.parse(text)}catch{}
+      const value=await readJson(response);
       return {status:response.status,value};
     }
   }

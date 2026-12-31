@@ -3,10 +3,12 @@
 Run from any directory with Python 3. Uses cached Cargo packages (offline) and
 retrieves only the pinned WebView2 license texts omitted by their crate archives.
 No binaries, authentication data, user paths, or browser profiles are collected.
---check validates the existing bundle without changing files.
+--check validates the existing bundle without changing files. Add --offline
+to check against preserved WebView2 texts and the local Cargo and Rust caches.
 """
 from pathlib import Path
 import argparse
+import functools
 import hashlib
 import html
 import json
@@ -17,6 +19,8 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = "x86_64-pc-windows-msvc"
 SDK_VERSION = "1.0.3800.47"
+WRAPPER_DIGEST = "0dcf41516e608bbcb6cdc5229feb7b86fe4a643b85e7df251133c93408fdac73"
+SDK_DIGEST = "0af8f1b807512aae39c2ac1aa4d0cae65cabecb6fd554b8439a5162a0d6eca55"
 WEBVIEW_REVISIONS = {
     "webview2-com": ("0.39.1", "edc2caf886175ccaebe86078c9cfe1ae2a187328"),
     "webview2-com-sys": ("0.39.1", "edc2caf886175ccaebe86078c9cfe1ae2a187328"),
@@ -26,14 +30,24 @@ WEBVIEW_REVISIONS = {
 def command(*args):
     return subprocess.check_output(args, cwd=ROOT)
 
+@functools.cache
 def fetch(url):
     with urllib.request.urlopen(url, timeout=30) as response:
         return response.read()
 
+def preserved(digest):
+    data = (ROOT / "third-party/licenses" / (digest + ".txt")).read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise RuntimeError("Preserved license digest differs: " + digest)
+    return data
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--offline", action="store_true")
     args = parser.parse_args()
+    if args.offline and not args.check:
+        parser.error("Use --offline with --check to verify the existing bundle")
     metadata = json.loads(command("cargo", "metadata", "--offline", "--locked",
                                   "--format-version", "1", "--filter-platform", TARGET))
     nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
@@ -70,7 +84,8 @@ def main():
             if version != expected_version or vcs["git"]["sha1"] != revision:
                 raise RuntimeError("Update the pinned WebView2 license and SDK provenance before regenerating")
             url = f"https://raw.githubusercontent.com/wravery/webview2-rs/{revision}/LICENSE"
-            notices.append(retain(fetch(url), "LICENSE (upstream repository root)", url))
+            text = preserved(WRAPPER_DIGEST) if args.offline else fetch(url)
+            notices.append(retain(text, "LICENSE (upstream repository root)", url))
         if not notices:
             raise RuntimeError(f"No license/notice text found for {name} {version}")
         components.append({"name": name, "version": version, "declared_license": package["license"],
@@ -78,11 +93,14 @@ def main():
     # The native loader linked by webview2-com-sys has its own Microsoft license;
     # the Rust wrapper's MIT grant does not replace this notice.
     sdk_url = f"https://www.nuget.org/packages/Microsoft.Web.WebView2/{SDK_VERSION}/License"
-    page = fetch(sdk_url).decode("utf-8")
-    block = re.search(r"<pre[^>]*>(.*?)</pre>", page, re.S)
-    if not block:
-        raise RuntimeError("NuGet license page structure changed")
-    license_text = html.unescape(block.group(1))
+    if args.offline:
+        license_text = preserved(SDK_DIGEST).decode("utf-8")
+    else:
+        page = fetch(sdk_url).decode("utf-8")
+        block = re.search(r"<pre[^>]*>(.*?)</pre>", page, re.S)
+        if not block:
+            raise RuntimeError("NuGet license page structure changed")
+        license_text = html.unescape(block.group(1))
     if "Copyright (C) Microsoft Corporation" not in license_text:
         raise RuntimeError("Unexpected WebView2 SDK license")
     sdk_notice = retain(license_text.encode("utf-8"), "Microsoft.Web.WebView2 license", sdk_url)
@@ -111,7 +129,7 @@ def main():
               "- Rust standard library: [complete upstream copyright/license bundle](third-party/rust/COPYRIGHT-library.html). This deliberately preserves notices for multiple platforms rather than removing potentially applicable attributions.",
               "- Microsoft Edge WebView2 Runtime is a separately installed prerequisite, not included in this source or executable distribution. It retains Microsoft's terms and its own third-party notices. Windows SDK/MSVC tools are likewise not distributed here.", "",
               "## Maintaining this bundle", "",
-              "Run `python scripts/generate_notices.py` after dependency or Rust toolchain updates. Run `python scripts/generate_notices.py --check` to verify the checked-in bundle. Cargo metadata uses the local cache; the script fetches the pinned WebView2 upstream license and official NuGet license page. It stops if the pinned WebView2 version/revision changes and needs review.", "",
+              "Run `python scripts/generate_notices.py --check --offline` to check the bundle against cached dependencies, the installed Rust toolchain and the preserved WebView2 texts. Omitting `--offline` retrieves the pinned upstream license and official NuGet license page. After dependency or toolchain changes, review the WebView2 revisions and digests, then run `python scripts/generate_notices.py` to regenerate the bundle.", "",
               "The [manifest](third-party/manifest.json) records exact versions, public provenance URLs, the Cargo.lock digest, and every notice digest. Public upstream copyright-holder names/emails are intentional legal attributions, not local user/session data.", ""]
     output["THIRD_PARTY_NOTICES.md"] = "\n".join(lines).encode()
     for path, data in output.items():

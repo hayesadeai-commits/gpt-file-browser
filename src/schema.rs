@@ -24,40 +24,40 @@ pub struct Observation {
     pub schema: String,
 }
 
-/// Retain query names and a narrow set of simple option values; redact other values.
+/// Retain recognized option names only. Even a short string can be a file ID.
 pub fn query_shape(raw: &str) -> Vec<(String, String)> {
     Url::parse(raw)
         .ok()
         .map(|u| {
             u.query_pairs()
+                .take(64)
                 .map(|(k, v)| {
-                    let safe_value = if v.is_empty() {
-                        "<empty>".into()
-                    } else if [
-                        "limit",
-                        "offset",
-                        "page_size",
-                        "page",
-                        "sort",
-                        "sort_by",
-                        "order",
-                        "direction",
-                        "include_deleted",
-                        "include_archived",
-                        "filter",
-                        "source",
-                        "include_folders",
-                    ]
-                    .contains(&k.as_ref())
-                        && v.len() < 60
-                        && v.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-                    {
-                        v.to_string()
-                    } else {
-                        "<present>".into()
+                    let key = match k.as_ref() {
+                        "limit"
+                        | "offset"
+                        | "page_size"
+                        | "page"
+                        | "sort"
+                        | "sort_by"
+                        | "order"
+                        | "direction"
+                        | "include_deleted"
+                        | "include_archived"
+                        | "filter"
+                        | "source"
+                        | "include_folders"
+                        | "q"
+                        | "cursor"
+                        | "include_files"
+                        | "include_hidden_files"
+                        | "include_provider_roots"
+                        | "parent_directory_id"
+                        | "categories"
+                        | "trashed_only" => k.as_ref(),
+                        _ => "[other-key]",
                     };
-                    (k.to_string(), safe_value)
+                    let shape = if v.is_empty() { "<empty>" } else { "<present>" };
+                    (key.to_owned(), shape.to_owned())
                 })
                 .collect()
         })
@@ -68,7 +68,7 @@ pub fn query_shape(raw: &str) -> Vec<(String, String)> {
 /// Exclude authentication, token, download, and content paths from inspection.
 pub fn candidate(raw: &str) -> Option<String> {
     let u = Url::parse(raw).ok()?;
-    if u.scheme() != "https" || u.host_str() != Some("chatgpt.com") {
+    if u.origin().ascii_serialization() != "https://chatgpt.com" {
         return None;
     }
     let parts: Vec<_> = u.path_segments()?.collect();
@@ -89,16 +89,11 @@ pub fn candidate(raw: &str) -> Option<String> {
         "/{}",
         parts
             .iter()
-            .map(|s| {
-                if !s.is_empty()
-                    && s.len() < 40
-                    && s.bytes()
-                        .all(|b| b.is_ascii_lowercase() || b == b'-' || b == b'_')
-                {
-                    *s
-                } else {
-                    "{id}"
-                }
+            .map(|s| match *s {
+                "backend-api" | "library" | "drive" | "space" | "files" | "items" | "nodes"
+                | "node" | "folders" | "directories" | "storage" | "usage" | "thumbnail_url"
+                | "restore" | "trash" => *s,
+                _ => "{id}",
             })
             .collect::<Vec<_>>()
             .join("/")
@@ -157,12 +152,6 @@ fn walk(v: &Value, path: &str, depth: usize, out: &mut Vec<String>) {
         Value::Object(o) => {
             for (k, child) in o.iter().take(40) {
                 // Recognized schema names only. Dynamic keys can themselves contain private data.
-                let record_field = path == "$.items[0]"
-                    && k.len() < 64
-                    && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                    && !["token", "cookie", "password", "secret", "authorization"]
-                        .iter()
-                        .any(|x| k.to_ascii_lowercase().contains(x));
                 let safe = match k.as_str() {
                     "data" | "items" | "files" | "folders" | "results" | "entries" | "children"
                     | "id" | "file_id" | "name" | "filename" | "title" | "size" | "bytes"
@@ -171,7 +160,13 @@ fn walk(v: &Value, path: &str, depth: usize, out: &mut Vec<String>) {
                     | "cursor" | "has_more" | "total" | "count" | "limit" | "offset"
                     | "metadata" | "status" | "is_deleted" | "deleted_at" | "next"
                     | "pagination" | "permissions" | "owner" | "workspace_id" | "url" => k.as_str(),
-                    _ if record_field => k.as_str(),
+                    "file_name"
+                    | "file_size_bytes"
+                    | "parent_directory_id"
+                    | "directory_id"
+                    | "access_kind"
+                    | "library_artifact_type"
+                    | "trashed_at" => k.as_str(),
                     _ => "[other-key]",
                 };
                 walk(child, &format!("{path}.{safe}"), depth + 1, out);
@@ -205,6 +200,19 @@ mod tests {
         }
         assert!(s.contains("$.items[0].bytes: number"));
         assert!(s.contains("$.next_cursor: string"));
+    }
+    #[test]
+    fn dynamic_keys_paths_and_filter_values_stay_private() {
+        let raw = "https://chatgpt.com/backend-api/files/library/files/private_name/node?source=secret&secret_key=abc";
+        let path = candidate(raw).unwrap();
+        assert_eq!(path, "/backend-api/files/library/files/{id}/node");
+        let query = query_shape(raw);
+        assert_eq!(query[0], ("source".into(), "<present>".into()));
+        assert_eq!(query[1], ("[other-key]".into(), "<present>".into()));
+        let structure = describe(br#"{"items":[{"private_key":1,"trashed_at":null}]}"#).unwrap();
+        assert!(!structure.contains("private_key"));
+        assert!(structure.contains("trashed_at: null"));
+        assert!(candidate("https://chatgpt.com:444/files").is_none());
     }
     #[test]
     fn only_service_metadata_paths() {

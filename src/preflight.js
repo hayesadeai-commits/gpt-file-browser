@@ -8,8 +8,9 @@
 (f,n)=>{
   if(n.id!==f.id)return 'identity';
   if(n.access_kind!=='owned')return 'ownership';
+  if(['page','site','site_preview','app_block'].includes(n.library_artifact_type))return 'item type';
   if((n.name??n.file_name)!==f.name)return 'name';
-  if(n.file_size_bytes!==f.bytes)return 'size';
+  if((n.file_size_bytes??null)!==f.bytes)return 'size';
   if((n.parent_directory_id??n.directory_id??'')!==f.parent)return 'folder';
   // A changed content ID is a new file version even when name and size are unchanged.
   if(f.file_id&&n.file_id&&n.file_id!==f.file_id)return 'file version';

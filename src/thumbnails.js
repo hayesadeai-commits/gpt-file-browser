@@ -10,6 +10,9 @@
 const PREVIEW_SLOTS = 6, PREVIEW_RETRIES = 6;
 let previewEpoch = 0, previewActive = 0, previewQueue = [];
 const previewCache = new Map(), previewPending = new Set(), previewRetries = new Map();
+// Each view has one row per ID. Rebuild this index with the visible page, so
+// asynchronous replies can find an exact revision without scanning the DOM.
+const previewBoxes = new Map();
 /** Bind cached pixels to both stable file identity and the listed revision timestamp. */
 const previewKey = f => JSON.stringify([f.id, f.modified || '']);
 /** Mirror native image eligibility so generic-MIME PNG/JPG/icon files still receive previews. */
@@ -33,6 +36,7 @@ const previewObserver = new IntersectionObserver(entries => {
     if (!entry.isIntersecting) continue;
     const el = entry.target, key = el.dataset.key;
     previewObserver.unobserve(el);
+    if (previewBoxes.get(key) !== el) continue;
     if (previewCache.has(key)) { applyPreview(el, previewCache.get(key)); continue; }
     if (previewPending.has(key)) continue;
     previewPending.add(key);
@@ -44,7 +48,7 @@ const previewObserver = new IntersectionObserver(entries => {
 function pumpPreviews() {
   while (previewActive < PREVIEW_SLOTS && previewQueue.length) {
     const p = previewQueue.shift();
-    if (!document.querySelector(`.file-visual[data-id="${CSS.escape(p.id)}"]`)) {
+    if (!previewBoxes.has(p.key)) {
       previewPending.delete(p.key);
       continue;
     }
@@ -52,8 +56,6 @@ function pumpPreviews() {
     send('thumbnail:' + JSON.stringify({id: p.id, modified: p.modified, epoch: previewEpoch}));
   }
 }
-/** Every drawn thumbnail box for one file revision. */
-const visualsFor = key => [...document.querySelectorAll('.file-visual')].filter(el => el.dataset.key === key);
 /** Handle native results. A busy or interrupted load is retried a bounded number of times
  * instead of being cached as unavailable; a real failure is cached until refresh.
  * Old epochs are ignored before touching current counters or caches. */
@@ -68,7 +70,8 @@ window.showPreview = r => {
     const epoch = previewEpoch;
     setTimeout(() => {
       if (epoch !== previewEpoch) return;
-      for (const el of visualsFor(key)) previewObserver.observe(el);
+      const el = previewBoxes.get(key);
+      if (el && !previewPending.has(key) && !previewCache.has(key)) previewObserver.observe(el);
     }, 300);
     pumpPreviews();
     return;
@@ -76,7 +79,8 @@ window.showPreview = r => {
   previewRetries.delete(key);
   previewCache.set(key, r.data || null);
   while (previewCache.size > 300) previewCache.delete(previewCache.keys().next().value);
-  for (const el of visualsFor(key)) {
+  const el = previewBoxes.get(key);
+  if (el) {
     applyPreview(el, r.data);
     if (!r.data) el.title = 'Preview unavailable';
   }
@@ -94,28 +98,32 @@ window.clearPreviews = () => {
   previewPending.clear();
   previewRetries.clear();
   previewCache.clear();
+  previewBoxes.clear();
   previewObserver.disconnect();
 };
 // Before the table is rebuilt: forget queued (not yet requested) rows; in-flight loads continue.
 renderHooks.before.push(() => {
   previewObserver.disconnect();
+  previewBoxes.clear();
   for (const p of previewQueue) previewPending.delete(p.key);
   previewQueue = [];
 });
 // Each new row: tag its thumbnail box, then paint from cache or wait until it scrolls into
 // view. Loading starts only after a completed listing, so a scan is never slowed by images.
 renderHooks.row.push((box, f) => {
+  if (!previewEligible(f)) { box.title = f.mime; return; }
+  const store = stores[viewMode];
+  if (store.busy || !store.complete) return;
   box.dataset.id = f.id;
   box.dataset.name = f.name;
   box.dataset.modified = f.modified || '';
   box.dataset.key = previewKey(f);
-  if (!previewEligible(f)) { box.title = f.mime; return; }
+  previewBoxes.set(box.dataset.key, box);
   box.classList.add('image-type');
-  const store = stores[viewMode];
   if (previewCache.has(box.dataset.key)) {
     applyPreview(box, previewCache.get(box.dataset.key));
     if (!previewCache.get(box.dataset.key)) box.title = 'Preview unavailable';
-  } else if (!store.busy && store.complete) {
+  } else {
     previewObserver.observe(box);
   }
 });
@@ -177,7 +185,7 @@ function showHoverPreview(r) {
   if (r.retry && hoverTries < HOVER_RETRIES) {
     const epoch = previewEpoch;
     setTimeout(() => {
-      if (epoch !== previewEpoch || hoverTarget?.dataset.key !== key || hoverPending.has(key)) return;
+      if (epoch !== previewEpoch || hoverTarget?.dataset.key !== key || hoverPending.has(key) || hoverCache.has(key)) return;
       hoverTries++;
       hoverPending.add(key);
       send('thumbnail:' + JSON.stringify({id: r.id, modified: r.modified, epoch, full: true}));

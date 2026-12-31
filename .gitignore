@@ -3,6 +3,7 @@
 /app-data/
 /reports/
 /work/
+/delete me/
 *.exe
 *.pdb
 *.res

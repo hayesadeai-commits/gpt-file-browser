@@ -1,8 +1,53 @@
 # Validation
 
-Documentation reviewed against the current source on November 22, 2026. This file contains no account inventories, personal filenames, file IDs, or machine-specific paths.
+Documentation reviewed against the source on December 31, 2026. Earlier checks below describe the revisions and conditions on their respective dates.
 
-## Latest recorded checks
+## Audit and local verification on December 31, 2026
+
+The audit covered the Rust coordinator, WebView callbacks, embedded service scripts, local interface, previews, exports, build script, notice generator and regression tests. An independent reviewer checked the proposed fixes and the implementation. The published 1.0.2 archive remains unchanged.
+
+| Area | Finding and correction |
+| --- | --- |
+| Trash and restore | A stale node or full listing could override the stricter quick lookup. All three paths now check the ID and a recent Trash timestamp. An ambiguous rejection remains uncertain. Restore retries only its readback. Preflight rejects a change to a special artifact. |
+| Listing completeness | Queries no longer inherit unknown browser filters. Library and Trash share a streaming 2 MiB limit, bounded read retries and field selection. A malformed Trash page fails before its rows are merged. Nullable names and parent fields now follow the same fallback rules as preflight. |
+| Session and diagnostics | App-issued listing replies cannot supply session credentials. Session changes invalidate outstanding schema captures, clear their display and discard prior-account UI state. Exported diagnostics redact dynamic names and query values. Quota summaries contain only the fields used by the meter. |
+| Queue and receipts | A failed final write blocks promotion. A synchronous start failure writes the abandoned state even when no callback will arrive. Compact receipts serialize the required fields directly. Running counts and a completed-ID index replace repeated searches through prior results. |
+| Interface | Native eligibility controls selection. Reserved removals preserve visible ordering. Counts update incrementally, folder paths change with folder data, and collapsed details defer row creation. Thumbnail callbacks use a page index keyed by ID and revision. Diagnostic rows append without replacing earlier selections. |
+| Packaging | Bare filenames in the Cargo allowlist matched four documents in a discarded release copy. Anchoring the patterns at the package root excludes those copies even when their names match current documentation. |
+
+Local checks passed for 57 Rust tests, strict Clippy, Rust formatting, JavaScript syntax, the Node regression suite and the offline notice verification. The notice check compared 84 Cargo components and 55 notice and index files against the local cache, toolchain and preserved license digests. It made no upstream requests.
+
+The path-remapped Windows x64 release built offline with the locked dependencies. The isolated startup check exited successfully and confirmed both the synthetic WebView2 response and the hidden browser's active state. The window stayed within the monitor's work area. The executable contained the updated UI and session markers and passed local path checks. The source package listing matched all 88 expected paths. The original 1.0.2 release ZIP still matched its saved SHA-256.
+
+### Browser measurements
+
+The [Chromium fixture](tests/ui.cjs) ran in local headless Chrome 159 with the production HTML, CSS and scripts, synthetic data and a mock IPC bridge. It checked table stability, source and destination counts, pending and completed details, select-all across pages, disabled rows, review of 5,000 files, Cancel focus, view switches and access to Stop and paging controls. The interface was visually checked at 980×680 in light mode and 1280×720 in dark mode.
+
+In the initial 980×680 comparison, the median for 40 simulated verification updates fell from 2,363 ms in the pre-audit working copy to 6.4 ms after the UI changes. Both runs used the system dark theme, 10,000 synthetic files sorted by natural name, 100 reservations and 50 pending checks. The fixture takes five samples after a warm-up and explicitly calls the render function after each update. The collapsed details list went from 90 hidden result and pending rows to zero. Follow-up runs took 7.1–7.9 ms in light mode and 7.3–11.6 ms in dark mode. These measurements cover synchronous script and DOM work. They exclude painting, native IPC, receipt writes and network time. System load can affect the timings.
+
+### Limits of this audit
+
+There was no signed-in test or live cloud operation. The request marker, response limits, stricter Trash checks and current service compatibility still need validation with an authorized account. A Trash timestamp can be up to two minutes earlier than the request or two minutes ahead of the local clock. This accommodates clock differences and cannot establish which client made the change. A missing or out-of-window timestamp can leave an otherwise successful move unconfirmed. Refresh both lists before deciding whether to retry.
+
+## Local verification on December 27, 2026
+
+All 51 Rust tests, formatting, strict Clippy, JavaScript syntax checks, the Node regression suite and the path-remapped offline release build passed. The Windows startup smoke test passed with an isolated profile. No signed-in service checks or live file changes were performed. The inventory tests now check the header checkbox for partial and complete selections, hidden selections, blocked-only matches and a replaced result after a row removal.
+
+In Node 24, 500 calls to `selectRange` took a median of 444 ms at commit `92c07bb` and 3.7 ms with the position index. Each run used a fresh 10,000-row array with string IDs, every 53rd row blocked, and alternating check states over the last 100 rows five times without Shift. The median covers seven runs after one warm-up and includes building the index. It excludes rendering, selection totals and network work.
+
+All local Markdown file links resolved. The lockfile digest, Rust compiler version and 53 bundled notice files matched the manifest. The archived 1.0.2 ZIP matched its SHA-256 checksum and remains unchanged. The local source includes changes since that release.
+
+## Local verification on December 26, 2026
+
+All 51 Rust tests, strict Clippy, formatting, JavaScript syntax checks, the Node regression suite and the path-remapped offline release build passed. The Windows startup smoke test passed with a temporary LOCALAPPDATA directory. No signed-in service checks or live file changes were run. The existing 1.0.2 release archive remains unchanged.
+
+Regression checks cover a failed final receipt blocking queue promotion, delayed and persistently missing restored files with a single restore request, and a mock shell running the complete inventory script. The shell checks conflicting listings, selection preservation, unknown review sizes and clearing both views and batch details on sign-in changes. The tests do not simulate a live account switch during a batch.
+
+A Node 24 comparison against commit `92c07bb` used 10,000 synthetic names in shuffled numeric order, sorted by name with the full list already cached. Each run searched for `f`, `fi`, `fil`, `file`, `file 1`, `file 12`, then cleared the search. The median of seven runs after warm-up fell from 131 ms to 4 ms. Ordered IDs matched at every step. This measures filtering and collecting IDs, excluding rendering, initial sorting and network time.
+
+The locked dependency digest, installed compiler version and all 53 bundled notice files matched the local manifest. The online notice generator was not rerun.
+
+## Earlier checks through November 22, 2026
 
 - 50 Rust unit tests passed.
 - JavaScript regression groups passed: preflight comparisons, Trash verification and pagination, the listing fetch (bounded retry, backoff, slim rows), hover lifecycle/retry behavior, Shift-click ranges, queue visibility with whole-collection filtering/sorting/caching, size and file-kind formatting, and JPG content fallback.
@@ -13,7 +58,7 @@ Documentation reviewed against the current source on November 22, 2026. This fil
 
 Not verified against the live service in a recorded test:
 
-- Larger-than-50 file pages and large-scale concurrent folder reads. Their fallback (step down to the node-listing service default with no size parameter) is covered by unit tests only. The scan-complete status line reports pages and seconds so the effect can be seen on a real Library.
+- Larger-than-50 file pages and large-scale concurrent folder reads. Their fallback (step down to the node-listing service default with no size parameter) is covered by unit tests only. The scan-complete status line reports file count and elapsed seconds so the effect can be seen on a real Library.
 - The name filter (`q`) combined with `trashed_only`. A November 22 read-only check confirmed that the ID filter (`allowlist_ids`) can find existing Trash entries. The complete Trash listing remains the fallback when a direct lookup is unavailable.
 - Trash and restore with the current confirmation reads. Each file still gets exactly one mutation, in the same sequence.
 
@@ -28,7 +73,7 @@ Rust unit tests cover:
 - Page-size fallback: stepping down on refusals and unanswered requests, keeping a size once a scan completes with it, and restoring the fastest size when even the service default fails.
 - Classifying listing replies (rejected sign-in, refusal, no answer) before they reach the inventory, and equivalence of slim and full listing rows.
 - Rebuilding listing URLs without inherited search/type/size filters and rejecting unrelated hosts.
-- Mutation eligibility, blocked-file isolation, bounded four-file Trash concurrency, stopping without abandoning in-flight checks, out-of-order receipt tracking, sequential restore, FIFO batch promotion, duplicate reservations, and queue limits.
+- Mutation eligibility, blocked-file isolation, four concurrent Trash sends and four independent verification slots, stopping without abandoning in-flight checks, out-of-order receipt tracking, sequential restore, FIFO batch promotion, duplicate reservations, and queue limits.
 - Merging of Trash lookup hints, and assembly of the mutation script: each placeholder appears once, a hostile file name stays inside its JSON string, and no permanent or batch delete is requested.
 - Account-change invalidation of pending Trash requests and cached rows.
 - Diagnostic schema redaction, bounded structural output, and CSV formula protection.
@@ -41,14 +86,14 @@ The [Node regression harness](tests/preflight.cjs) executes production script te
 - Legacy null timestamps and changed identity, ownership, filename, size, folder, or content version.
 - Missing normal-node lookup after trashing, delayed Trash visibility, and issuing only one mutation.
 - Confirming a move with one filtered Trash request regardless of Trash size; learning which filter works; polling a proven lookup while the listing lags; dropping refused or ignored filters; and sending no filtered requests once both are known not to work.
-- Rejecting a filtered Trash result stamped before the request, a rejected request reported as a failure, an invisible result reported as uncertain even when every shortcut is claimed to work, and a failed pre-check reported as "nothing was sent".
+- Rejecting stale timestamps on filtered, node and full-list reads. A rejected request needs a known opposite state to count as unchanged. Missing evidence stays uncertain and a failed pre-check sends no mutation.
 - Restoring a file beyond the first 5,000 Trash entries; rejecting missing/repeated cursors and exhausted pagination limits.
 - The listing fetch: retrying only throttling/gateway statuses with backoff and a retry cap, reducing items to the parsed fields without inventing a cursor, passing unexpected shapes and non-JSON error pages through with their status, and the response size limit.
 - Hover dismissal, late responses, cached re-entry, scroll dismissal, bounded retries, and dismissal when the table is rebuilt.
-- Shift-click ranges across pages, deselection, blocked rows, and missing anchors.
+- Shift-click ranges across pages, deselection, blocked rows, missing anchors and header state after filtering or updating the list.
 - Original JPG fallback after thumbnail HTTP, network, or decode failure.
 - Confirmed queue IDs are hidden and unselected immediately; releasing reservations restores unprocessed rows without reselecting them.
-- Whole-collection filtering and sorting: natural name order, unknown values last, case-insensitive search, type filter, folder descendants with cyclic parents, the separate Trash store, and reuse of the sorted result until its inputs change.
+- Whole-collection filtering and sorting: natural name order, unknown values last, case-insensitive search, type filter, folder descendants with cyclic parents, the separate Trash store, reuse of the unfiltered order after clearing a search, invalidation on reservations and row changes, per-store totals and localized date formatting.
 
 The image/DOM mocks test control flow, not native image codecs, real pointer geometry, or every visual layout. Unit tests do not contact ChatGPT or change cloud files.
 
@@ -64,9 +109,11 @@ Live service behavior can change. Do not claim a real bulk-mutation test from mo
 
 ## Reproduce the checks
 
-Use the environment setup and commands in [README.md](README.md#build-and-tests). They keep Cargo output outside the source checkout and remap personal build paths. Node.js is required for the JavaScript checks; no npm dependencies are needed.
+Use the environment setup and commands in [README.md](README.md#build-and-tests). They keep Cargo output in the ignored `work/` folder and remap personal build paths. The JavaScript tests use Node.js with built-in Fetch support and require no npm packages. The recorded run used Node 24.
 
-The `--smoke-test` option creates both WebViews and checks local interface readiness before exiting. It uses the normal private profile and does not verify authentication, inventory completeness, or cloud mutations.
+Run `node tests/ui.cjs` and open `work/ui-check.html` in a local Chromium browser. The tab title reports the median time, count of collapsed detail rows and pass or failure. To compare an earlier compatible UI, supply the path to its `src` directory as the first argument. That mode runs the shared checks and skips assertions specific to the updated interface. Regenerate the fixture after changing the UI.
+
+The `--smoke-test` option creates both WebViews and checks local interface readiness before exiting. The README temporarily redirects `LOCALAPPDATA` to a disposable location. Without that override the app uses its normal private profile. The check does not verify authentication, inventory completeness or cloud mutations.
 
 ## Runtime storage and sharing
 
@@ -80,7 +127,17 @@ Queued multi-batch behavior is covered by unit tests and mocked UI execution. No
 
 The root license and Cargo package metadata declare MIT for this project's own code. The third-party notice generator resolves the locked Windows dependency graph, includes build dependencies, and preserves upstream license/copyright/notice texts with SHA-256 digests. Missing WebView2 crate licenses are taken from the exact crate revisions; the native loader notice is taken from its official SDK package license. Rust standard-library notices come from the installed toolchain's copyright bundle.
 
-Run `python scripts/generate_notices.py --check` and `cargo package --list --allow-dirty` to check reproducibility and packaging. Source and executable distributions must keep `LICENSE`, `THIRD_PARTY_NOTICES.md`, and all referenced `third-party/` files. This is scoped to the recorded dependencies, Windows target, and toolchain; updates require a renewed check.
+Run `python scripts/generate_notices.py --check --offline` and `cargo package --list --locked --offline --allow-dirty` to check the local bundle and packaging. The offline check uses pinned digests for the preserved WebView2 license texts. Omit `--offline` from the Python command to compare against upstream sources. Source and executable distributions must keep `LICENSE`, `THIRD_PARTY_NOTICES.md`, and all referenced `third-party/` files. Recheck after changes to dependencies, Windows target or toolchain.
+
+In this checkout the package should contain the tracked tree except `.gitignore`, plus Cargo’s two generated metadata files. Stage intended source additions before running this comparison. Any output from `Compare-Object` needs review.
+
+```powershell
+$listed = cargo package --list --locked --offline --allow-dirty
+if ($LASTEXITCODE -ne 0) { throw 'Cargo package listing failed' }
+$actual = $listed | ForEach-Object { $_.Replace('\', '/') }
+$expected = @(git ls-files | Where-Object { $_ -ne '.gitignore' }) + @('.cargo_vcs_info.json', 'Cargo.toml.orig')
+Compare-Object -ReferenceObject $expected -DifferenceObject $actual
+```
 
 ## Reviewed advisory: glib on non-Windows targets
 
@@ -135,7 +192,7 @@ The Windows startup smoke test also checks the actual window frame against the m
 
 ## Windows release package
 
-The release package is assembled from an explicit allowlist: the path-remapped Windows executable, README, MIT license, third-party notices and bundled license texts. Browser profiles, logs, settings, receipts, build caches and Git metadata are excluded. The package version in Cargo also sets the file and product versions shown by Windows.
+The 1.0.2 release package was assembled from an explicit allowlist: the path-remapped Windows executable, README, validation summary, MIT license, third-party notices and bundled license texts. Browser profiles, logs, settings, receipts, build caches and Git metadata are excluded. The package version in Cargo also sets the file and product versions shown by Windows.
 
 ## Browser activity while the file list is open
 

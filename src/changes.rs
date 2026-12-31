@@ -11,7 +11,7 @@
 use crate::{AppEvent, inventory::FileRow, service};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use tao::event_loop::EventLoopProxy;
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -36,6 +36,41 @@ pub struct Outcome {
     pub status: String,
     pub message: String,
 }
+
+/// Results are append-only. Maintain summary counts and a membership index here
+/// so progress and duplicate checks need not repeatedly scan a 5,000-file batch.
+#[derive(Default)]
+pub struct Outcomes {
+    entries: Vec<Outcome>,
+    ids: HashSet<String>,
+    verified: usize,
+    skipped: usize,
+}
+
+impl Outcomes {
+    pub fn push(&mut self, outcome: Outcome) {
+        self.verified += usize::from(outcome.status == "verified");
+        self.skipped += usize::from(outcome.status == "skipped");
+        self.ids.insert(outcome.id.clone());
+        self.entries.push(outcome);
+    }
+
+    pub fn entries(&self) -> &[Outcome] {
+        &self.entries
+    }
+
+    pub fn verified(&self) -> usize {
+        self.verified
+    }
+
+    pub fn skipped(&self) -> usize {
+        self.skipped
+    }
+
+    pub fn attention(&self) -> usize {
+        self.entries.len() - self.verified - self.skipped
+    }
+}
 /// Independent send and confirmation pools. current reserves every unfinished
 /// file; pending confirmations do not block new sends from the reviewed batch.
 /// Session material in Confirmation is deliberately never serialized to receipts.
@@ -45,7 +80,7 @@ pub struct Job {
     pub current: BTreeMap<String, FileRow>,
     pub confirmations: BTreeMap<String, Confirmation>,
     pub requests_sent: usize,
-    pub outcomes: Vec<Outcome>,
+    pub outcomes: Outcomes,
     pub stop: bool,
 }
 pub const SEND_LIMIT: usize = 4;
@@ -233,7 +268,7 @@ impl Job {
         }
         while let Some(f) = self.remaining.pop_front() {
             // Native review already deduplicates IDs. Keep this defense at dispatch too.
-            if self.current.contains_key(&f.id) || self.outcomes.iter().any(|o| o.id == f.id) {
+            if self.current.contains_key(&f.id) || self.outcomes.ids.contains(&f.id) {
                 continue;
             }
             self.current.insert(f.id.clone(), f.clone());
@@ -254,7 +289,7 @@ pub fn eligible(f: &FileRow) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
         && f.access == "owned"
         && !["page", "site", "site_preview", "app_block"].contains(&f.artifact.as_str())
-        && f.file_id.is_some()
+        && f.file_id.as_ref().is_some_and(|id| !id.is_empty())
 }
 
 /// Build the browser script for one file. The static preflight function is inserted first
@@ -279,6 +314,7 @@ fn script(
         "mutation_status": confirmation.and_then(|c|c.mutation_status),
     });
     include_str!("changes.js")
+        .replace("__READ_JSON__", include_str!("read_json.js"))
         .replace("__PREFLIGHT__", include_str!("preflight.js"))
         .replace("__ARGS__", &args.to_string())
 }
@@ -356,6 +392,30 @@ mod tests {
         .unwrap()
     }
     #[test]
+    fn results_count_each_status_and_prevent_repeat_dispatch() {
+        let mut job = Job {
+            action: Action::Trash,
+            remaining: vec![row("libfile_verified"), row("libfile_next")].into(),
+            current: BTreeMap::new(),
+            confirmations: BTreeMap::new(),
+            requests_sent: 0,
+            outcomes: Default::default(),
+            stop: false,
+        };
+        for status in ["skipped", "verified", "uncertain", "failed"] {
+            job.outcomes.push(Outcome {
+                id: format!("libfile_{status}"),
+                name: "fixture".into(),
+                status: status.into(),
+                message: String::new(),
+            });
+        }
+        assert_eq!(job.outcomes.verified(), 1);
+        assert_eq!(job.outcomes.skipped(), 1);
+        assert_eq!(job.outcomes.attention(), 2);
+        assert_eq!(job.take_next().unwrap().id, "libfile_next");
+    }
+    #[test]
     fn cdp_numbers_accept_integral_floats_without_truncation() {
         for json in ["1700000000000", "1700000000000.0", "1.7e12"] {
             assert_eq!(
@@ -376,7 +436,7 @@ mod tests {
             current: BTreeMap::new(),
             confirmations: BTreeMap::new(),
             requests_sent: 0,
-            outcomes: vec![],
+            outcomes: Default::default(),
             stop: false,
         };
         let receipt = || Confirmation {
@@ -440,7 +500,7 @@ mod tests {
             job.next_confirmation().is_some(),
             "Stopping sends must still drain queued verification"
         );
-        assert_eq!(job.outcomes.len(), 4);
+        assert_eq!(job.outcomes.entries().len(), 4);
     }
     #[test]
     fn pending_rows_are_bounded_and_list_running_checks_first() {
@@ -450,7 +510,7 @@ mod tests {
             current: BTreeMap::new(),
             confirmations: BTreeMap::new(),
             requests_sent: 0,
-            outcomes: vec![],
+            outcomes: Default::default(),
             stop: false,
         };
         for i in 0..120 {
@@ -491,7 +551,7 @@ mod tests {
             current: BTreeMap::new(),
             confirmations: BTreeMap::new(),
             requests_sent: 0,
-            outcomes: vec![],
+            outcomes: Default::default(),
             stop: false,
         };
         let reserved = job.reserve_sends();
@@ -504,14 +564,22 @@ mod tests {
         // The receipt could not be written: none of the reserved files may be sent.
         job.abandon(reserved, "Could not save the action log");
         assert!(job.stop && job.current.is_empty() && job.remaining.is_empty());
-        let statuses: Vec<_> = job.outcomes.iter().map(|o| o.status.as_str()).collect();
+        let statuses: Vec<_> = job
+            .outcomes
+            .entries()
+            .iter()
+            .map(|o| o.status.as_str())
+            .collect();
         assert_eq!(
             statuses,
             [
                 "failed", "skipped", "skipped", "skipped", "skipped", "skipped", "skipped"
             ]
         );
-        assert_eq!(job.outcomes[0].message, "Could not save the action log");
+        assert_eq!(
+            job.outcomes.entries()[0].message,
+            "Could not save the action log"
+        );
         assert_eq!(job.requests_sent, 0);
         // Restores reserve one at a time.
         job.action = Action::Restore;
@@ -542,9 +610,10 @@ mod tests {
     #[test]
     fn request_data_is_only_ever_inserted_as_a_json_value() {
         let template = include_str!("changes.js");
-        for placeholder in ["__ARGS__", "__PREFLIGHT__"] {
+        for placeholder in ["__ARGS__", "__PREFLIGHT__", "__READ_JSON__"] {
             assert_eq!(template.matches(placeholder).count(), 1, "{placeholder}");
             assert!(!include_str!("preflight.js").contains(placeholder));
+            assert!(!include_str!("read_json.js").contains(placeholder));
         }
         // A hostile file name must stay inside its JSON string: it cannot close a comment,
         // end the string, or be mistaken for a placeholder.
@@ -581,7 +650,7 @@ mod tests {
             current: BTreeMap::new(),
             confirmations: BTreeMap::new(),
             requests_sent: 0,
-            outcomes: vec![],
+            outcomes: Default::default(),
             stop: false,
         };
         let mut waiting = VecDeque::from([
@@ -612,7 +681,7 @@ mod tests {
             current: BTreeMap::new(),
             confirmations: BTreeMap::new(),
             requests_sent: 0,
-            outcomes: vec![],
+            outcomes: Default::default(),
             stop: false,
         };
         job.take_next();
@@ -672,7 +741,7 @@ mod tests {
             current: BTreeMap::from([("libfile_a".into(), row("libfile_a"))]),
             confirmations: BTreeMap::new(),
             requests_sent: 0,
-            outcomes: vec![],
+            outcomes: Default::default(),
             stop: true,
         };
         let review = Review {
@@ -723,7 +792,7 @@ mod tests {
             current: BTreeMap::new(),
             confirmations: BTreeMap::new(),
             requests_sent: 0,
-            outcomes: vec![],
+            outcomes: Default::default(),
             stop: false,
         };
         assert_eq!(j.take_next().unwrap().id, "libfile_a");
@@ -738,8 +807,8 @@ mod tests {
         assert!(j.take_next().is_none());
         assert!(j.current.contains_key("libfile_a"));
         assert_eq!(j.current.len(), 3);
-        assert_eq!(j.outcomes[0].id, "libfile_e");
-        assert_eq!(j.outcomes[0].status, "skipped");
+        assert_eq!(j.outcomes.entries()[0].id, "libfile_e");
+        assert_eq!(j.outcomes.entries()[0].status, "skipped");
         let mut waiting = VecDeque::from([Review {
             nonce: 9,
             action: Action::Trash,
@@ -760,7 +829,7 @@ mod tests {
             current: BTreeMap::new(),
             confirmations: BTreeMap::new(),
             requests_sent: 0,
-            outcomes: vec![],
+            outcomes: Default::default(),
             stop: false,
         };
         assert!(j.take_next().is_some());

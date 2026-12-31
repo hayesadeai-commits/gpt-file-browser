@@ -58,30 +58,41 @@ pub fn install(
                 let mut raw = PWSTR::null();
                 request.Uri(&mut raw)?;
                 let url = take_pwstr(raw);
-                let Some(path) = schema::candidate(&url) else {
+                // Without diagnostics only native Library listing requests matter.
+                if !url.starts_with("https://chatgpt.com/") {
                     return Ok(());
-                };
-                let query = schema::query_shape(&url);
+                }
+                let inspecting = enabled.get() && count.get() < schema::LIMIT && flight.get() < 3;
+                if !inspecting && !url.starts_with("https://chatgpt.com/backend-api/files/library")
+                {
+                    return Ok(());
+                }
                 let mut method_ptr = PWSTR::null();
                 request.Method(&mut method_ptr)?;
                 let method = take_pwstr(method_ptr);
+                let listing = crate::service::observed_listing_context(&method, &url);
+                if !inspecting && listing.is_none() {
+                    return Ok(());
+                }
+                let headers = request.Headers()?;
                 let mut has_auth = windows::core::BOOL::default();
-                request
-                    .Headers()?
-                    .Contains(w!("Authorization"), &mut has_auth)?;
+                headers.Contains(w!("Authorization"), &mut has_auth)?;
                 let authenticated_header = has_auth.as_bool();
                 // Session discovery must follow both legacy and current native listing traffic.
                 // Headers stay in memory; POST filters/search text are deliberately not retained.
-                if let Some(listing_url) = crate::service::observed_listing_context(&method, &url)
+                // A late verification from the previous account must never switch us back.
+                let mut own_request = windows::core::BOOL::default();
+                if let Some(listing_url) = listing
                     && authenticated_header
+                    && headers
+                        .Contains(w!("X-GPT-File-Browser"), &mut own_request)
+                        .is_ok()
+                    && !own_request.as_bool()
                 {
                     let mut auth_ptr = PWSTR::null();
-                    request
-                        .Headers()?
-                        .GetHeader(w!("Authorization"), &mut auth_ptr)?;
+                    headers.GetHeader(w!("Authorization"), &mut auth_ptr)?;
                     let mut account_ptr = PWSTR::null();
-                    let account = if request
-                        .Headers()?
+                    let account = if headers
                         .GetHeader(w!("ChatGPT-Account-ID"), &mut account_ptr)
                         .is_ok()
                     {
@@ -97,9 +108,13 @@ pub fn install(
                 }
                 // Session discovery above stays active even when diagnostic inspection is off
                 // or its concurrent body reads are saturated.
-                if !enabled.get() || count.get() >= schema::LIMIT || flight.get() >= 3 {
+                if !inspecting {
                     return Ok(());
                 }
+                let Some(path) = schema::candidate(&url) else {
+                    return Ok(());
+                };
+                let query = schema::query_shape(&url);
                 let response = args.Response()?;
                 let mut mime = PWSTR::null();
                 if response

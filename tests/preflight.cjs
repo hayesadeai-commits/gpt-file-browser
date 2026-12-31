@@ -32,11 +32,15 @@ assert.equal(check(scanned,{...current,parent_directory_id:'libdir_other'}),'fol
 assert.equal(check(scanned,{...current,file_id:'file_new_version'}),'file version');
 assert.equal(check(scanned,{...current,access_kind:'shared'}),'ownership');
 assert.equal(check(scanned,{...current,id:'libfile_different'}),'identity');
-console.log('9 preflight regression checks passed.');
+assert.equal(check(scanned,{...current,library_artifact_type:'site'}),'item type');
+assert.equal(check({...scanned,bytes:null},{...current,file_size_bytes:undefined}),null);
+assert.equal(check(scanned,{...current,file_size_bytes:undefined}),'size');
+console.log('Preflight checks passed, including changed artifact type and unavailable sizes.');
 
 // Execute the actual mutation script (src/changes.js) against a simulated service.
 /** Assemble the script the way changes.rs does: preflight first, request data last. */
-const changeScript=args=>source('changes.js').replace('__PREFLIGHT__',()=>source('preflight.js')).replace('__ARGS__',()=>JSON.stringify(args));
+const withReader=name=>source(name).replace('__READ_JSON__',()=>source('read_json.js'));
+const changeScript=args=>withReader('changes.js').replace('__PREFLIGHT__',()=>source('preflight.js')).replace('__ARGS__',()=>JSON.stringify(args));
 /**
  * A Library with a Trash listing of 50-item pages. Options describe how the service behaves:
  * whether Trash honours an ID or name filter, what a trashed file's own node returns, how
@@ -49,7 +53,7 @@ function libraryService(options={}){
  let trashed=opt.startTrashed,stamp=opt.startTrashed?'2026-11-01T00:00:00Z':null,trashReads=0;
  const others=Array.from({length:opt.others},(_,i)=>({id:'libfile_other_'+i,name:'other-'+i+'.png',trashed_at:'2026-01-01T00:00:00Z'}));
  const entry=()=>({...current,trashed_at:stamp});
- const reply=(status,body)=>({status,json:async()=>body});
+ const reply=(status,body)=>new Response(JSON.stringify(body),{status});
  const fetch=async(url,request={})=>{
   const method=request.method||'GET';
   assert.equal(request.headers.Authorization,'test');
@@ -60,6 +64,7 @@ function libraryService(options={}){
   }
   if(url.endsWith('/restore')){assert.equal(method,'POST');state.mutations++;trashed=false;stamp=null;return reply(200,{});}
   if(method==='POST'){
+   assert.equal(request.headers['X-GPT-File-Browser'],'1');
    const q=JSON.parse(request.body);
    assert.equal(q.limit,50);assert.equal(q.trashed_only,true);assert.equal(q.include_hidden_files,true);
    const kind=q.allowlist_ids?'by_id':q.q!==undefined?'by_name':'walk';state[kind]++;
@@ -78,7 +83,8 @@ function libraryService(options={}){
    return reply(200,page(q.cursor===null?0:Number(q.cursor)));
   }
   state.node++;
-  if(!trashed)return reply(200,state.mutations&&opt.startTrashed?{...current,trashed_at:null}:current);
+  if(opt.startTrashed && state.mutations && state.node<=opt.restoreLag)return reply(404,{});
+  if(!trashed)return reply(200,opt.missingState?current:{...current,trashed_at:null});
   return opt.nodeAfter==='trashed'?reply(200,entry()):reply(404,{});
  };
  return {fetch,state};
@@ -86,7 +92,7 @@ function libraryService(options={}){
 async function change(action,options,lookup){
  const service=libraryService(options);
  const script=changeScript({file:scanned,action,authorization:'test',lookup});
- const result=await vm.runInNewContext(script,{location:{origin:'https://chatgpt.com'},URLSearchParams,AbortSignal,setTimeout:fn=>fn(),fetch:service.fetch});
+ const result=await vm.runInNewContext(script,{location:{origin:'https://chatgpt.com'},URLSearchParams,TextDecoder,AbortSignal,setTimeout:fn=>fn(),fetch:service.fetch});
  return {result,...service.state};
 }
 (async()=>{
@@ -99,7 +105,7 @@ async function change(action,options,lookup){
    if(opt.lostResponse&&request?.method==='DELETE')throw Error('response lost');
    return response;
   };
-  const run=extra=>vm.runInNewContext(changeScript({file:scanned,action:'trash',authorization:'test',lookup:{by_id:true,node:false},...extra}),{location:{origin:'https://chatgpt.com'},URLSearchParams,AbortSignal,setTimeout:fn=>fn(),fetch});
+  const run=extra=>vm.runInNewContext(changeScript({file:scanned,action:'trash',authorization:'test',lookup:{by_id:true,node:false},...extra}),{location:{origin:'https://chatgpt.com'},URLSearchParams,TextDecoder,AbortSignal,setTimeout:fn=>fn(),fetch});
   const sent=await run({phase:'send'});
   assert.equal(sent.status,'sent');assert.equal(service.state.mutations,1);
   assert.equal(service.state.node,1);assert.equal(service.state.by_id+service.state.by_name+service.state.walk,0,'Sending must not wait for readback');
@@ -142,9 +148,12 @@ async function change(action,options,lookup){
  assert.equal(r.result.status,'verified');assert.deepEqual([r.walk,r.mutations],[2,1]);
  // A quick result stamped before this request is not evidence that this request worked.
  r=await change('trash',{supportsId:true,staleStamp:true});
- assert.equal(r.result.status,'verified','The full listing remains the standard of proof');
+ assert.equal(r.result.status,'uncertain','An old full-list result cannot confirm a new request');
  assert(r.walk>=1,'Stale quick evidence must fall through to the full listing');
- assert.equal(r.result.lookup.by_id,false);assert.equal(r.mutations,1);
+ assert.equal(r.mutations,1);
+ r=await change('trash',{nodeAfter:'trashed',staleStamp:true});
+ assert.equal(r.result.status,'uncertain','An old node cannot confirm a new request');
+ assert.equal(r.mutations,1);
  // Where the node itself shows the trashed state, no Trash request is needed at all.
  r=await change('trash',{nodeAfter:'trashed',others:5000});
  assert.equal(r.result.status,'verified');assert.deepEqual([r.node,r.by_id,r.by_name,r.walk,r.mutations],[2,0,0,0,1]);
@@ -152,6 +161,9 @@ async function change(action,options,lookup){
  // Outcomes other than success are unchanged: a rejected request is a failure...
  r=await change('trash',{supportsId:true,supportsName:true,deleteWorks:false,deleteStatus:403});
  assert.equal(r.result.status,'failed');assert.match(r.result.message,/Service rejected the change \(HTTP 403\)/);assert.equal(r.mutations,1);
+ r=await change('trash',{deleteWorks:false,deleteStatus:403,missingState:true});
+ assert.equal(r.result.status,'uncertain','Missing readback state cannot prove a failed change');
+ assert.equal(r.mutations,1);
  // ...and a request whose effect cannot be seen anywhere stays uncertain, never retried.
  r=await change('trash',{supportsId:true,visibleAfter:Infinity});
  assert.equal(r.result.status,'uncertain');assert.match(r.result.message,/could not be verified \(HTTP 200\)/);assert.equal(r.mutations,1);
@@ -159,18 +171,29 @@ async function change(action,options,lookup){
  r=await change('trash',{visibleAfter:Infinity},{by_id:true,by_name:true,node:true});
  assert.equal(r.result.status,'uncertain');assert.equal(r.mutations,1);
  // A file that cannot be read beforehand is a plain failure: nothing was sent.
- const offline=await vm.runInNewContext(changeScript({file:scanned,action:'trash',authorization:'test'}),{location:{origin:'https://chatgpt.com'},URLSearchParams,AbortSignal,setTimeout:fn=>fn(),fetch:async()=>{throw Error('offline')}});
+ const offline=await vm.runInNewContext(changeScript({file:scanned,action:'trash',authorization:'test'}),{location:{origin:'https://chatgpt.com'},URLSearchParams,TextDecoder,AbortSignal,setTimeout:fn=>fn(),fetch:async()=>{throw Error('offline')}});
  assert.equal(offline.status,'failed');assert.match(offline.message,/Nothing was sent/);
+ const requests=[];
+ const nowSite=await vm.runInNewContext(changeScript({file:scanned,action:'trash',phase:'send',authorization:'test'}),{
+  location:{origin:'https://chatgpt.com'},URLSearchParams,TextDecoder,AbortSignal,
+  fetch:async(url,request)=>{requests.push(request.method);return Response.json({...current,library_artifact_type:'site'})}
+ });
+ assert.deepEqual(requests,['GET']);assert.equal(nowSite.status,'failed');assert.match(nowSite.message,/item type/);
  console.log('Trash verification checks passed: one-request lookup, learned hints, lag, refused/ignored filters, stale evidence, single mutation.');
 
  // Restore: the file is located in Trash with one request where a filter works.
  r=await change('restore',{supportsId:true,startTrashed:true,others:5000});
  assert.equal(r.result.status,'verified');assert.deepEqual([r.by_id,r.walk,r.mutations],[1,0,1]);
+ r=await change('restore',{supportsId:true,startTrashed:true,restoreLag:2});
+ assert.equal(r.result.status,'verified');assert.equal(r.node,3);assert.equal(r.mutations,1);
+ r=await change('restore',{supportsId:true,startTrashed:true,restoreLag:Infinity});
+ assert.equal(r.result.status,'uncertain');assert.equal(r.node,3);assert.equal(r.mutations,1);
+ assert.match(r.result.message,/Library/);
  // Without a usable filter, restore still reads Trash to the end; failures there send nothing.
  const restoreScript=changeScript({file:scanned,action:'restore',authorization:'test'});
- for(const mode of ['large','missing-cursor','repeated-cursor','exhausted']){
+ for(const mode of ['large','missing-cursor','repeated-cursor','exhausted','malformed-item']){
   let reads=0,mutations=0;
-  const result=await vm.runInNewContext(restoreScript,{location:{origin:'https://chatgpt.com'},URLSearchParams,AbortSignal,setTimeout:fn=>fn(),fetch:async(url,options)=>{
+  const result=await vm.runInNewContext(restoreScript,{location:{origin:'https://chatgpt.com'},URLSearchParams,TextDecoder,AbortSignal,setTimeout:fn=>fn(),fetch:async(url,options)=>{
    let body,status=200;
    if(url.endsWith('/restore')){mutations++;body={};}
    else if(options.method==='POST'){
@@ -181,9 +204,10 @@ async function change(action,options,lookup){
      reads++;const matched=mode==='large'&&reads===101;
      body={items:matched?[{...current,trashed_at:'2026-11-14T21:43:00Z'}]:Array.from({length:50},(_,i)=>({id:'libfile_other_'+reads+'_'+i})),cursor:matched?null:(mode==='repeated-cursor'?'same':String(reads))};
      if(mode==='missing-cursor')delete body.cursor;
+     if(mode==='malformed-item')body={items:[{...current,trashed_at:'2026-11-14T21:43:00Z'},null],cursor:null};
     }
    }else body={...current,trashed_at:null};
-   return {status,json:async()=>body};
+   return new Response(JSON.stringify(body),{status});
   }});
   if(mode==='large'){assert.equal(result.status,'verified');assert.equal(reads,101);assert.equal(mutations,1);assert.deepEqual(hints(result.lookup),{by_id:false,by_name:false,node:null});}
   else {assert.equal(result.status,'failed');assert.equal(mutations,0);if(mode==='exhausted'){assert.equal(reads,1000);assert.match(result.message,/too large to check/);}}
@@ -193,15 +217,16 @@ async function change(action,options,lookup){
 
 // Execute the actual listing fetch: bounded retry, slim rows, and preserved validation shape.
 (async()=>{
- const template=embedded('service.rs');
+ const template=withReader('listing.js');
  const fields=['id','name','file_size_bytes','trashed_at'];
  const run=async(replies,args={})=>{
   let calls=0;const waits=[];
-  const script=template.replace('{args}',JSON.stringify({url:'https://chatgpt.com/backend-api/files/library/nodes',authorization:'test',account:'acct',fields,...args}));
-  const result=await vm.runInNewContext(script,{location:{origin:'https://chatgpt.com'},AbortController,clearTimeout,setTimeout:(fn,ms)=>{if(ms<30000){waits.push(ms);fn();}return 0;},fetch:async(url,options)=>{
+  const script=template.replace('__ARGS__',()=>JSON.stringify({url:'https://chatgpt.com/backend-api/files/library/nodes',authorization:'test',account:'acct',fields,...args}));
+  const result=await vm.runInNewContext(script,{location:{origin:'https://chatgpt.com'},TextDecoder,AbortSignal,clearTimeout,setTimeout:(fn,ms)=>{if(ms<30000){waits.push(ms);fn();}return 0;},fetch:async(url,options)=>{
    assert.equal(options.method,args.body?'POST':'GET');if(args.body){assert.deepEqual(JSON.parse(options.body),args.body);assert.equal(options.headers['Content-Type'],'application/json');}assert.equal(options.headers.Authorization,'test');assert.equal(options.headers['ChatGPT-Account-ID'],'acct');
    const reply=replies[Math.min(calls++,replies.length-1)];
-   return {status:reply.status,headers:{get:name=>name==='retry-after'?reply.retryAfter??null:null},body:{cancel:async()=>{}},text:async()=>reply.text??JSON.stringify(reply.body)};
+   assert.equal(options.headers['X-GPT-File-Browser'],'1');
+   return new Response(reply.text??JSON.stringify(reply.body),{status:reply.status,headers:reply.retryAfter?{'retry-after':reply.retryAfter}:{}});
   }});
   return {result,calls,waits};
  };
@@ -228,12 +253,63 @@ async function change(action,options,lookup){
  r=await run([{status:200,body:{used_bytes:1,allowed_bytes:2}}],{fields:null});
  assert.deepEqual(JSON.parse(JSON.stringify(r.result.body)),{used_bytes:1,allowed_bytes:2});
  await assert.rejects(run([{status:200,text:'x'.repeat(2097153)}]),/too large/);
- await assert.rejects(vm.runInNewContext(template.replace('{args}','{}'),{location:{origin:'https://example.test'}}),/Sign-in required/);
+ await assert.rejects(vm.runInNewContext(template.replace('__ARGS__','{}'),{location:{origin:'https://example.test'}}),/Sign-in required/);
+ await assert.rejects(run([{status:200,text:'é'.repeat(1048577)}]),/too large/);
+ const trashBody={limit:50,cursor:null,include_hidden_files:true,trashed_only:true};
+ r=await run([{status:429,retryAfter:'-8'},{status:200,body:page}],{url:'https://chatgpt.com/backend-api/files/library',body:trashBody});
+ assert.deepEqual(r.waits,[500]);assert.equal(r.result.body.items[0].thumbnail,undefined);
  const postBody={limit:50,cursor:'next',include_hidden_files:true,trashed_only:false};
  r=await run([{status:503},{status:200,body:page}],{url:'https://chatgpt.com/backend-api/files/library',body:postBody});
  assert.equal(r.calls,2);assert.equal(r.result.status,200);assert.equal(r.result.body.items[0].id,'libfile_a');
  console.log('Listing fetch checks passed: GET/POST, exact read-only body, bounded retry, slim rows, validation shape.');
 })().catch(e=>{console.error(e);process.exitCode=1;});
+
+// Check that the read-only comparison uses the same bounded reader and cannot
+// recapture its own requests. Only aggregate results leave the browser script.
+(async()=>{
+ const a={url:'https://chatgpt.com/backend-api/files/library/nodes',authorization:'test'};
+ const script=withReader('listing_probe.js').replace('__PROBE_ARGS__',()=>JSON.stringify(a));
+ const result=await vm.runInNewContext(script,{location:{origin:'https://chatgpt.com'},URL,TextDecoder,AbortSignal,performance,
+  fetch:async(url,request)=>{
+   assert.equal(request.headers['X-GPT-File-Browser'],'1');
+   const items=url.includes('include_files=false')?[]:[current];
+   return Response.json({items,cursor:null});
+  }
+ });
+ assert.equal(result.baseline.files,1);assert.equal(result.file_comparison.changed,0);
+ assert.equal(result.repeat_comparison.missing,0);
+ assert(!JSON.stringify(result).includes(current.name));
+ console.log('Read-only comparison returns matching aggregates.');
+})().catch(e=>{console.error(e);process.exitCode=1;});
+
+// Thumbnail callbacks must target the exact visible revision. No DOM scans
+// or network requests are available in this harness.
+{
+ const hooks={row:[],before:[],after:[]},sent=[],window={addEventListener(){}};
+ const box=()=>({dataset:{},classList:{add(){}},setAttribute(){},replaceChildren(img){this.image=img}});
+ let intersect;
+ const context=vm.createContext({window,renderHooks:hooks,viewMode:'files',stores:{files:{busy:false,complete:true}},
+  document:{body:{append(){}},createElement:box,addEventListener(){}},$:()=>({}),send:cmd=>sent.push(cmd),
+  IntersectionObserver:class {constructor(cb){intersect=cb} observe(){} unobserve(){} disconnect(){}},
+  setTimeout,clearTimeout});
+ vm.runInContext(source('thumbnails.js'),context);
+ const original=box(),replacement=box(),f={id:'libfile_preview',name:'a.png',modified:'v1',mime:'image/png'};
+ hooks.row[0](original,f);
+ const visible=target=>intersect([{target,isIntersecting:true}]);
+ visible(original);
+ for(const before of hooks.before)before();
+ hooks.row[0](replacement,{...f,modified:'v2'});
+ visible(original);visible(replacement);
+ assert.equal(sent.length,2);
+ window.showPreview({...f,epoch:0,data:'old'});
+ assert(!original.image&&!replacement.image);
+ window.showPreview({...f,modified:'v2',epoch:0,data:'new'});
+ assert.equal(replacement.image.src,'new');
+ window.clearPreviews();
+ visible(replacement);
+ assert.equal(sent.length,2,'An entry from a previous epoch cannot restart loading');
+ console.log('Thumbnail revision, detached row and epoch checks passed.');
+}
 
 // Hover lifecycle: opening, leaving during fetch, and cached re-entry.
 {
@@ -315,6 +391,7 @@ async function change(action,options,lookup){
  assert.equal(vm.runInContext('reservedIds.size',context),0);assert.deepEqual([...selected],['next']);assert.equal(rendered,2);
 
  vm.runInContext(region('inventory.js','format'),context);
+ vm.runInContext(region('inventory.js','summary'),context);
  const row=(id,name,extra={})=>({id,name,mime:'',parent:'',folder:false,bytes:null,modified:null,...extra});
  vm.runInContext('let viewMode="files",sortKey="name",sortDirection=1;const stores={files:{rows:new Map(),version:0},trash:{rows:new Map(),version:0}};function load(view,rows){stores[view].rows=new Map(rows.map(r=>[r.id,prepare(r)]));stores[view].version++}'+region('inventory.js','filter'),context);
  const ids=()=>vm.runInContext('filteredFiles().map(f=>f.id).join(",")',context);
@@ -337,7 +414,22 @@ async function change(action,options,lookup){
  inputs.findfiles='FILE2';assert.equal(ids(),'f2','Search is case-insensitive');
  inputs.findfiles='';inputs.typefilter='document';assert.equal(ids(),'f10,f2');
  inputs.typefilter='all';
- assert.equal(vm.runInContext('filteredFiles()===before',context),false,'Changed filters are recomputed, not served stale');
+ assert.equal(ids(),'f10,f2,none');
+ assert.equal(vm.runInContext('filteredFiles()===before',context),true,'Clearing filters restores the cached order');
+ const summary=()=>vm.runInContext('totals(stores.files)',context);
+ const initial=summary();
+ assert.equal(initial.files,3);assert.equal(initial.folders,1);assert.equal(initial.bytes,905);
+ assert.equal(summary(),initial);
+ inputs.findfiles='file';
+ context.window.showQueue({ids:['f10'],batches:1,files:1});
+ assert.equal(ids(),'f2');assert.equal(summary(),initial,'Reservations do not change inventory totals');
+ context.window.showQueue({ids:[],batches:0,files:0});
+ assert.equal(ids(),'f10,f2');
+ inputs.findfiles='';assert.equal(ids(),'f10,f2,none');
+ vm.runInContext('stores.files.rows.delete("f10");stores.files.version++',context);
+ assert.equal(ids(),'f2,none');assert.equal(summary().bytes,900);assert.equal(summary().files,2);
+ assert.equal(vm.runInContext('whenText({_time:null})',context),'Unknown');
+ assert.equal(vm.runInContext('whenText({_time:0})',context),new Date(0).toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'}));
  // Folder filters include descendants and tolerate cyclic parent links.
  context.rows=[row('d1','Top',{folder:true,parent:'d3'}),row('d2','Inner',{folder:true,parent:'d1'}),row('d3','Loop',{folder:true,parent:'d2'}),row('x','x.txt',{parent:'d2'}),row('y','y.txt',{parent:'dz'}),row('z','z.txt',{parent:''})];
  vm.runInContext('load("files",rows);sortKey="name";sortDirection=1',context);
@@ -379,15 +471,15 @@ async function change(action,options,lookup){
    }
    if(method==='POST'){
     assert(state.trashed);state.events.push('verify');
-    return {status:200,json:async()=>({items:[node],cursor:null})};
+    return Response.json({items:[node],cursor:null});
    }
-   state.events.push('preflight');return {status:200,json:async()=>node};
+   state.events.push('preflight');return Response.json(node);
   };
   const start=performance.now();
   await Promise.all(Array.from({length:concurrency},async()=>{
    while(next<files.length){
     const file=files[next++];active++;peak=Math.max(peak,active);
-    const result=await vm.runInNewContext(changeScript({file,action:'trash',authorization:'test',lookup:{by_id:true,by_name:false,node:false}}),{location:{origin:'https://chatgpt.com'},URLSearchParams,AbortSignal,Date,setTimeout,fetch});
+    const result=await vm.runInNewContext(changeScript({file,action:'trash',authorization:'test',lookup:{by_id:true,by_name:false,node:false}}),{location:{origin:'https://chatgpt.com'},URLSearchParams,TextDecoder,AbortSignal,Date,setTimeout,fetch});
     active--;assert.equal(result.status,'verified');assert.equal(result.node.id,file.id);
    }
   }));
@@ -404,19 +496,131 @@ async function change(action,options,lookup){
  const element=()=>{const el={style:{},append(){},replaceChildren(){},remove(){}};made.push(el);return el;};
  const $=id=>{if(!nodes.has(id))nodes.set(id,element());return nodes.get(id)};
  const reservedIds=new Set(['libfile_fixture']);
- const context=vm.createContext({window:{},document:{createDocumentFragment:element,createElement:element,getElementById:()=>null},$,reservedIds,reservedVersion:0,jobActive:false,queuedBatchCount:0,queuedFileCount:0,requestRender(){vm.runInContext('paintJob()',context)},updateActions(){}});
+ const context=vm.createContext({window:{},document:{createDocumentFragment:element,createElement:element,getElementById:()=>null},$,reservedIds,reservedVersion:0,jobActive:false,queuedBatchCount:0,queuedFileCount:0,viewMode:'files',stores:{files:{rows:new Map()}},requestRender(){},updateActions(){}});
  vm.runInContext(region('inventory.js','batch_progress'),context);
  const data={id:1,action:'trash',active:true,offset:0,verified:0,attention:0,skipped:0,remaining:1,requests_sent:1,awaiting_confirmation:1,outcomes:[],confirmation_rows:[{id:'libfile_fixture',name:'fixture.png',verifying:true}]};
+ $('job-list').hidden=true;
  context.window.showJob(data);
  assert(reservedIds.has('libfile_fixture'));
- assert.match($('job-text').textContent,/1 requests sent.*0 confirmed in Trash/);
+ assert.match($('job-text').textContent,/1 request sent.*0 confirmed in Trash/);
  assert.equal($('job-bar').style.width,'0%');assert.equal($('job-toggle').hidden,false);
  // A long backlog arrives as a bounded list plus a count, drawn as one summary row.
  made.length=0;context.window.showJob({...data,awaiting_confirmation:2000,confirmation_rows_more:1999});
+ assert.equal(made.length,0,'Collapsed details must not allocate any DOM rows');
+ $('job-list').hidden=false;
+ vm.runInContext('paintJobDetails()',context);
  assert(made.some(el=>/^and 1.?999 more$/.test(el.textContent||'')),'The uncounted backlog is summarised');
  assert(made.length<20,'Drawing cost does not grow with the backlog');
  assert(reservedIds.has('libfile_fixture'));
  context.window.showJob({...data,active:false,verified:1,remaining:0,awaiting_confirmation:0,confirmation_rows:[],outcomes:[{id:'libfile_fixture',name:'fixture.png',status:'verified',message:'Verified'}]});
  assert(!reservedIds.has('libfile_fixture'));assert.equal($('job-bar').style.width,'100%');
+ assert.equal(context.reservedVersion,0,'A verified removal from the source leaves the visible order intact');
  console.log('Split progress checks passed: sent is pending, verified releases reservations.');
+}
+
+// Exercise the complete inventory script with both views and a minimal local DOM.
+{
+ const nodes=new Map(),commands=[];
+ const element=()=>({
+  dataset:{},style:{},value:'',rows:[],children:[],classList:{toggle(){}},
+  addEventListener(){},setAttribute(){},focus(){},remove(){},close(){this.open=false},showModal(){this.open=true},
+  append(...items){this.children.push(...items)},replaceChildren(...items){this.children=items}
+ });
+ const get=id=>{if(!nodes.has(id))nodes.set(id,element());return nodes.get(id)};
+ get('typefilter').value='all';
+ get('job-list').hidden=true;
+ const window={},document={getElementById:get,createElement:element,createDocumentFragment:element,
+  addEventListener(){},querySelectorAll(){return []}};
+ const context=vm.createContext({window,document,send:cmd=>commands.push(cmd),Option:class {},
+  ResizeObserver:class {observe(){}},performance,setTimeout,clearTimeout});
+ const run=code=>vm.runInContext(code,context);
+ run(source('inventory.js'));
+ const diagnostic={status:200,method:'GET',path:'/files',schema:'shape'};
+ window.appendEvidence(diagnostic);
+ const entry=get('list').children[0];
+ entry.onclick();
+ window.appendEvidence(diagnostic);
+ assert.equal(get('list').children[0],entry);
+ assert.equal(get('detail').textContent,'shape');
+ assert.equal(get('count').textContent,'2');
+ window.showEvidence([]);
+ assert(get('save').disabled && !get('count').textContent);
+ assert.notEqual(get('detail').textContent,'shape');
+ run('stores.files.busy=true');
+ get('nav-trash').onclick();
+ assert(!commands.includes('load_trash'),'Switching views must not start a conflicting listing');
+ assert.equal(get('scanall').disabled,true);
+ run('selected.add("fixture");startScan()');
+ assert(run('selected.has("fixture")'),'Blocked scan preserves selection');
+ run('stores.files.busy=false;stores.trash.busy=true');
+ get('nav-files').onclick();
+ assert.equal(get('scanall').disabled,true);
+ get('findfiles').value='prior search';
+ window.showReview({nonce:123,action:'trash',files:[{name:'prior.txt',bytes:null}]});
+ assert.match(get('review-total').textContent,/unknown size/);
+ window.showJob({id:1,action:'trash',active:true,offset:0,verified:1,attention:0,skipped:0,remaining:1,
+  outcomes:[{name:'prior.txt',status:'verified',id:'prior',message:'ok'}]});
+ assert.equal(get('job-list').children.length,0);
+ get('job-toggle').onclick();
+ assert(get('job-list').children.length,'Expanding must show results received while collapsed');
+ run('stores.files.rows.set("prior",{id:"prior"});stores.trash.rows.set("other",{id:"other"})');
+ window.invalidateContext();
+ assert.equal(get('findfiles').value,'');
+ assert.equal(get('review-dialog').open,false);
+ assert.equal(get('review-files').children.length,0);
+ assert.equal(get('job-list').children.length,0);
+ assert.equal(get('job').hidden,true);
+ assert(run('!jobActive && !job && !stores.files.rows.size && !stores.trash.rows.size && !selected.size'));
+ assert.equal(get('scanall').disabled,false);
+ const header=get('selectfiltered');
+ run(`for (const id of ['a','b','blocked']) {
+   stores.files.rows.set(id,prepare({id,name:id,mime:'text/plain',bytes:1,action_blocked:id==='blocked'}));
+ } stores.files.version++;
+ selectRange(filteredFiles(),'a',true,false);paintSelection()`);
+ assert(header.indeterminate && !header.checked && !header.disabled);
+ run('selectRange(filteredFiles(),"b",true,true);paintSelection()');
+ assert(header.checked && !header.indeterminate,'Blocked rows do not prevent select-all');
+ get('findfiles').value='blocked';
+ run('paintSelection()');
+ assert(header.disabled && !header.checked && !header.indeterminate,'Hidden selections do not count');
+ run('selected.clear();paintSelection()');
+ assert(header.disabled,'No selectable rows even with empty selection');
+ get('findfiles').value='';
+ run('stores.files.rows.delete("b");stores.files.version++;selectRange(filteredFiles(),"a",true,false);paintSelection()');
+ assert(header.checked && !header.disabled,'New snapshot must discard the previous selection index');
+ // Simulate the actual native order: queue first, destination/source patches, then outcome.
+ const item=(id,bytes,extra={})=>({id,name:id,bytes,mime:'text/plain',parent:'',...extra});
+ const patch=(view,upsert,remove=[])=>window.patchView({view,upsert,remove});
+ window.showInventory({complete:true,busy:false,rows:[item('a',2),item('b',null),item('c',3)]});
+ run('reservedIds=new Set(["b","c"]);reservedVersion++;selected.clear()');
+ const initialOrder=run('filteredFiles()'),folderVersion=run('stores.files.folderVersion');
+ assert.equal(run('totals(stores.files).unknown'),1);
+ patch('trash',[item('b',null)]);
+ patch('files',[],['b']);
+ const result=(id,status,offset)=>window.showJob({id:2,action:'trash',active:!offset,offset,verified:1,attention:0,skipped:offset,remaining:1-offset,
+  outcomes:[{id,name:id,status,message:'done'}]});
+ result('b','verified',0);
+ assert.equal(run('filteredFiles()'),initialOrder);
+ assert.equal(run('totals(stores.files).unknown'),0);
+ assert.equal(run('totals(stores.files).bytes'),5);
+ assert.equal(run('totals(stores.trash).unknown'),1);
+ result('c','skipped',1);
+ assert.equal(run('filteredFiles().length'),2,'Skipped rows become visible again');
+ assert.equal(run('jobOutcomes.length'),2);
+ patch('files',[item('a',8),item('a',9)]);
+ assert.equal(run('totals(stores.files).bytes'),12);
+ assert.equal(run('stores.files.folderVersion'),folderVersion);
+ patch('files',[item('dir',null,{folder:true})]);
+ assert.equal(run('totals(stores.files).folders'),1);
+ assert.equal(run('stores.files.folderVersion'),folderVersion+1);
+ run('selected.add("a");selectionAnchor="a"');
+ patch('files',[item('a',9,{action_blocked:true,native_only:true})]);
+ assert(run('!selected.size && selectionAnchor === null'));
+ window.invalidateContext();
+ assert.equal(run('jobOutcomes.length'),0);
+ window.showInventory({complete:true,busy:false,rows:[item('queued',4)]});
+ window.showQueue({ids:['queued'],files:1,batches:1});
+ assert(get('empty-action').hidden && /in the queue/.test(get('empty-title').textContent));
+ window.invalidateContext();
+ console.log('Inventory shell checks passed: conflicting listings, review sizes and sign-in reset.');
 }

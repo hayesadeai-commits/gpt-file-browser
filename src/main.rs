@@ -300,16 +300,12 @@ impl Scan {
         self.halt(error);
         self.size = self.proven.unwrap_or(0);
     }
-    /// Files in the snapshot, excluding folders.
-    fn file_count(&self) -> usize {
-        self.inv.rows.values().filter(|r| !r.folder).count()
-    }
 }
 
 /// Classify one listing reply and take out its JSON body.
 fn page_body(result: Result<Value, String>) -> Result<Value, PageError> {
     let mut response = result.map_err(PageError::Transport)?;
-    match response.get("status").and_then(Value::as_u64).unwrap_or(0) {
+    match changes::browser_integer(&response["status"]).unwrap_or(0) {
         200 => {}
         code @ (401 | 403) => {
             return Err(PageError::Final(format!(
@@ -329,6 +325,18 @@ fn page_body(result: Result<Value, String>) -> Result<Value, PageError> {
     }
 }
 
+/// Only the meter's three fields belong in a local inventory export.
+fn usage_summary(mut value: Value) -> Option<Value> {
+    value
+        .as_object_mut()?
+        .retain(|key, field| match key.as_str() {
+            "used_bytes" | "allowed_bytes" => changes::browser_integer(field).is_some(),
+            "is_over_limit" => field.is_boolean(),
+            _ => false,
+        });
+    Some(value)
+}
+
 /// The separately listed Trash snapshot. Its generation rejects replies issued
 /// before a reload or a sign-in change.
 #[derive(Default)]
@@ -342,6 +350,42 @@ struct Trash {
 }
 
 impl Trash {
+    /// Validate a whole page before exposing any of it. A response for ordinary
+    /// Library files must never be mistaken for a complete Trash listing.
+    fn accept(&mut self, body: &Value) -> Result<(Vec<String>, Option<String>), String> {
+        let cursor = inventory::page_cursor(body)?;
+        if let Some(c) = &cursor
+            && (self.cursors.contains(c) || self.cursors.len() >= 999)
+        {
+            return Err("Trash repeated a cursor or exceeded 1,000 pages.".into());
+        }
+        let items = body["items"].as_array().ok_or("Trash response changed")?;
+        let mut rows = Vec::with_capacity(items.len());
+        for item in items {
+            let id = item["id"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .ok_or("Missing Trash item ID")?;
+            if id.starts_with("libfile_") {
+                if item["trashed_at"].as_str().is_none_or(str::is_empty) {
+                    return Err(
+                        "ChatGPT returned a file without a Trash date. Reload Trash.".into(),
+                    );
+                }
+                rows.push(inventory::parse_row(item)?);
+            }
+        }
+        if let Some(c) = &cursor {
+            self.cursors.insert(c.clone());
+        }
+        let mut added = Vec::with_capacity(rows.len());
+        for row in rows {
+            added.push(row.id.clone());
+            self.rows.insert(row.id.clone(), row);
+        }
+        Ok((added, cursor))
+    }
+
     /// Invalidate both visible Trash data and callbacks issued under the old context.
     /// Incrementing the generation is essential even if the old request is still running.
     fn invalidate(&mut self) {
@@ -380,11 +424,49 @@ fn trash_state(trash: &Trash) -> Value {
     json!({"busy": trash.busy, "complete": trash.complete, "error": trash.error})
 }
 
+/// Give the shell only the display fields and the native eligibility decision.
+/// Confirmation still resolves every ID against the authoritative snapshot.
+#[derive(serde::Serialize)]
+struct DisplayRow<'a> {
+    id: &'a str,
+    name: &'a str,
+    bytes: Option<u64>,
+    modified: Option<&'a str>,
+    mime: &'a str,
+    parent: &'a str,
+    folder: bool,
+    action_blocked: bool,
+    native_only: bool,
+}
+
+fn display_row(f: &inventory::FileRow) -> DisplayRow<'_> {
+    let blocked = !changes::eligible(f);
+    DisplayRow {
+        id: &f.id,
+        name: &f.name,
+        bytes: f.bytes,
+        modified: f.modified.as_deref(),
+        mime: &f.mime,
+        parent: &f.parent,
+        folder: f.folder,
+        action_blocked: blocked,
+        native_only: !f.action_blocked && blocked,
+    }
+}
+
+/// Stream borrowed display fields without allocating a second inventory.
+fn display_rows<'a>(rows: impl Iterator<Item = &'a inventory::FileRow>) -> String {
+    let mut buffer = Vec::new();
+    let mut serializer = serde_json::Serializer::new(&mut buffer);
+    serde::Serializer::collect_seq(&mut serializer, rows.map(display_row))
+        .expect("display metadata serializes to JSON");
+    String::from_utf8(buffer).expect("JSON is UTF-8")
+}
+
 /// Replace a view's rows with the authoritative native snapshot. Rows are written
 /// straight to text; a large collection is never copied into an intermediate tree.
 fn publish_view(shell: &wry::WebView, function: &str, rows: &Rows, state: Value) {
-    let rows =
-        serde_json::to_string(&rows.values().collect::<Vec<_>>()).unwrap_or_else(|_| "[]".into());
+    let rows = display_rows(rows.values());
     let _ = shell.evaluate_script(&format!(
         "window.{function}(Object.assign({state},{{rows:{rows}}}))"
     ));
@@ -408,7 +490,7 @@ fn patch_view(
     state: Option<Value>,
 ) {
     let state = state.unwrap_or_else(|| json!({}));
-    let upsert = serde_json::to_string(upsert).unwrap_or_else(|_| "[]".into());
+    let upsert = display_rows(upsert.iter().copied());
     let (view, remove) = (json!(view), json!(remove));
     let _ = shell.evaluate_script(&format!(
         "window.patchView(Object.assign({state},{{view:{view},upsert:{upsert},remove:{remove}}}))"
@@ -418,8 +500,7 @@ fn patch_view(
 /// Progress for the shell: totals, the outcomes from `offset` on, and a bounded list
 /// of the files awaiting readback. Mutation credentials are never included.
 fn job_progress(job: &changes::Job, id: u64, offset: usize) -> Value {
-    let count = |status: &str| job.outcomes.iter().filter(|o| o.status == status).count();
-    let (verified, skipped) = (count("verified"), count("skipped"));
+    let (verified, skipped) = (job.outcomes.verified(), job.outcomes.skipped());
     let pending = job.pending_rows();
     json!({
         "id": id,
@@ -434,17 +515,17 @@ fn job_progress(job: &changes::Job, id: u64, offset: usize) -> Value {
         "confirmation_rows": pending.iter().map(|(f, verifying)| json!({"id": f.id, "name": f.name, "verifying": verifying})).collect::<Vec<_>>(),
         "confirmation_rows_more": job.confirmations.len().saturating_sub(pending.len()),
         "skipped": skipped,
-        "attention": job.outcomes.len() - verified - skipped,
+        "attention": job.outcomes.attention(),
         "offset": offset,
-        "outcomes": &job.outcomes[offset..],
+        "outcomes": &job.outcomes.entries()[offset..],
     })
 }
 /// Publish progress and the outcomes not yet sent.
 /// `sent` tracks how many outcomes of this job the shell already holds.
 fn publish_job(shell: &wry::WebView, job: &changes::Job, id: u64, sent: &mut usize) {
-    let offset = (*sent).min(job.outcomes.len());
+    let offset = (*sent).min(job.outcomes.entries().len());
     let data = job_progress(job, id, offset);
-    *sent = job.outcomes.len();
+    *sent = job.outcomes.entries().len();
     call(shell, "showJob", &data);
 }
 /// Hide/unselect only confirmed reservations. Inventory remains authoritative until
@@ -473,7 +554,7 @@ fn cancel_waiting(waiting: &mut VecDeque<changes::Review>, root: &Path) -> Resul
             current: BTreeMap::new(),
             confirmations: BTreeMap::new(),
             requests_sent: 0,
-            outcomes: Vec::new(),
+            outcomes: Default::default(),
             stop: true,
         };
         j.take_next();
@@ -486,6 +567,8 @@ fn cancel_waiting(waiting: &mut VecDeque<changes::Review>, root: &Path) -> Resul
 
 /// Mutable batch state shared by the handlers that start or advance reviewed work.
 struct Batches {
+    /// Old-session callbacks still finish their receipts, but stay out of the new UI.
+    context_valid: bool,
     job: Option<changes::Job>,
     waiting: VecDeque<changes::Review>,
     /// Nonce of the batch whose files are in flight; independent of newer review dialogs.
@@ -521,7 +604,7 @@ impl Batches {
                 current: BTreeMap::new(),
                 confirmations: BTreeMap::new(),
                 requests_sent: 0,
-                outcomes: Vec::new(),
+                outcomes: Default::default(),
                 stop: false,
             };
             let result = change_next(
@@ -534,16 +617,26 @@ impl Batches {
                 root,
                 &mut self.journaled,
             );
+            let abandoned = if result.is_err() && next.current.is_empty() {
+                // A synchronous dispatch error has no callback to finalize this receipt.
+                finish_receipt(root, &mut next, self.active_nonce)
+            } else {
+                Ok(())
+            };
             self.job = Some(next);
             if result.is_err() {
-                let _ = cancel_waiting(&mut self.waiting, root);
+                cancel_waiting(&mut self.waiting, root)?;
             }
+            abandoned?;
             result?;
         }
         Ok(())
     }
     /// Send the current reservations and the active job's progress to the shell.
     fn publish(&mut self, shell: &wry::WebView) {
+        if !self.context_valid {
+            return;
+        }
         publish_queue(shell, self.job.as_ref(), &self.waiting);
         if let Some(j) = &self.job {
             publish_job(shell, j, self.active_nonce, &mut self.sent);
@@ -557,33 +650,70 @@ impl Batches {
 fn journal(root: &Path, job: &changes::Job, nonce: u64) -> Result<(), String> {
     let dir = root.join("reports");
     std::fs::create_dir_all(&dir).map_err(|_| "Could not create the action log directory")?;
+    let checking = job.confirmations.values().filter(|c| c.verifying).count();
     diagnostics::record(
         root,
         "queue_state",
-        json!({"batch":nonce,"sent":job.requests_sent,"unfinished":job.current.len(),"confirming":job.confirmations.len(),"sending":job.current.len().saturating_sub(job.confirmations.len()),"checking":job.confirmations.values().filter(|c|c.verifying).count(),"waiting_for_check":job.confirmations.values().filter(|c|!c.verifying).count(),"queued":job.remaining.len(),"verified":job.outcomes.iter().filter(|o|o.status=="verified").count(),"attention":job.outcomes.iter().filter(|o|o.status=="uncertain"||o.status=="failed").count(),"stopped":job.stop}),
+        json!({
+            "batch": nonce, "sent": job.requests_sent, "unfinished": job.current.len(),
+            "confirming": job.confirmations.len(),
+            "sending": job.current.len().saturating_sub(job.confirmations.len()),
+            "checking": checking, "waiting_for_check": job.confirmations.len() - checking,
+            "queued": job.remaining.len(), "verified": job.outcomes.verified(),
+            "attention": job.outcomes.attention(), "stopped": job.stop
+        }),
     );
-    let report = job_receipt(job);
+    let report = job_receipt(job).map_err(|_| "Could not prepare action log")?;
     let temp = dir.join(format!("actions-{nonce}.tmp"));
-    std::fs::write(
-        &temp,
-        serde_json::to_vec_pretty(&report).map_err(|_| "Could not prepare action log")?,
-    )
-    .map_err(|_| "Could not save the action log")?;
+    std::fs::write(&temp, report).map_err(|_| "Could not save the action log")?;
     std::fs::rename(&temp, dir.join(format!("actions-{nonce}.json")))
         .map_err(|_| "Could not finish saving the record of your changes".into())
 }
 
+/// A failed final receipt must prevent the next waiting batch from starting.
+fn finish_receipt(root: &Path, job: &mut changes::Job, nonce: u64) -> Result<(), String> {
+    journal(root, job, nonce).inspect_err(|_| job.stop = true)
+}
+
 /// Preserve all outstanding files even when responses finish out of order.
 /// Null means no request remains in flight, including for recovery tooling.
-fn job_receipt(job: &changes::Job) -> Value {
-    json!({
-        "action": job.action,
-        "outcomes": job.outcomes,
-        "pending": if job.current.is_empty() {None} else {Some(&job.current)},
-        "remaining": job.remaining.len(),
-        "queued_files": job.remaining,
-        "requests_sent": job.requests_sent,
-        "confirmations": job.confirmations.iter().map(|(id,c)|json!({"id":id,"sent":c.sent,"mutation_status":c.mutation_status,"verifying":c.verifying})).collect::<Vec<_>>(),
+fn job_receipt(job: &changes::Job) -> serde_json::Result<Vec<u8>> {
+    // Serialize the borrowed rows directly. A general JSON tree would clone every
+    // filename and field on each dispatch. Keep session material out by construction.
+    #[derive(serde::Serialize)]
+    struct Check<'a> {
+        id: &'a str,
+        sent: u64,
+        mutation_status: Option<u16>,
+        verifying: bool,
+    }
+    #[derive(serde::Serialize)]
+    struct Receipt<'a> {
+        action: changes::Action,
+        outcomes: &'a [changes::Outcome],
+        pending: Option<&'a Rows>,
+        remaining: usize,
+        queued_files: &'a VecDeque<inventory::FileRow>,
+        requests_sent: usize,
+        confirmations: Vec<Check<'a>>,
+    }
+    serde_json::to_vec(&Receipt {
+        action: job.action,
+        outcomes: job.outcomes.entries(),
+        pending: (!job.current.is_empty()).then_some(&job.current),
+        remaining: job.remaining.len(),
+        queued_files: &job.remaining,
+        requests_sent: job.requests_sent,
+        confirmations: job
+            .confirmations
+            .iter()
+            .map(|(id, c)| Check {
+                id,
+                sent: c.sent,
+                mutation_status: c.mutation_status,
+                verifying: c.verifying,
+            })
+            .collect(),
     })
 }
 
@@ -871,6 +1001,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut review: Option<changes::Review> = None;
     let mut action_nonce = 0u64;
     let mut batches = Batches {
+        context_valid: true,
         job: None,
         waiting: VecDeque::new(),
         active_nonce: 0,
@@ -880,8 +1011,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     // Set while the window is moving or resizing; its placement is written once it rests.
     let mut placement_due: Option<Instant> = None;
-    // A completed old-session action is still journaled, but must not repopulate new-session rows.
-    let mut job_context_valid = true;
     let mut connection_deadline: Option<Instant> = None;
     let mut close_after_actions = false;
     let mut shell_ready = false;
@@ -947,10 +1076,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(j) = batches.job.as_mut() {
                         j.stop = true;
                     }
-                    let _ = cancel_waiting(&mut batches.waiting, &root);
+                    let cancelled = cancel_waiting(&mut batches.waiting, &root);
                     close_after_actions = true;
                     batches.publish(&shell);
-                    status = info(MSG_CLOSING);
+                    status = match cancelled { Ok(()) => info(MSG_CLOSING), Err(e) => alert(e) };
                 } else {
                     *flow = ControlFlow::Exit;
                 }
@@ -1020,6 +1149,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             connection_deadline = None;
                             scan.start_new();
                             scan.usage = None;
+                            call(&shell, "showUsage", &Value::Null);
                             scan.started = Some(Instant::now());
                             show_browser_pane(&browser, false);
                             // Requests run inside the signed-in page. If there is no session yet,
@@ -1053,7 +1183,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     // Trash maintains its own generation, cursor history, and completeness flag.
                     "load_trash" => {
-                        if scan.running || batches.busy() {
+                        if scan.running || trash.busy || batches.busy() {
                             status = alert(MSG_BUSY);
                         } else if let Some(s) = &session {
                             review = None;
@@ -1079,7 +1209,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     "stop_actions" => {
-                        let _ = cancel_waiting(&mut batches.waiting, &root);
+                        if let Err(e) = cancel_waiting(&mut batches.waiting, &root) { status = alert(e); }
                         if let Some(j) = batches.job.as_mut() {
                             j.stop = true;
                         }
@@ -1177,13 +1307,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     action: r.action,
                                     remaining: r.files.clone().into(),
                                     current: BTreeMap::new(),
-                confirmations: BTreeMap::new(), requests_sent:0,
-                                    outcomes: Vec::new(),
+                                    confirmations: BTreeMap::new(),
+                                    requests_sent: 0,
+                                    outcomes: Default::default(),
                                     stop: false,
                                 };
                                 journal(&root, &queued, r.nonce)?;
                                 batches.waiting.push_back(r);
-                                job_context_valid = true;
+                                batches.context_valid = true;
                                 batches.start_queued(&browser, s, &proxy, &root)
                             })();
                             if let Err(e) = accepted {
@@ -1216,7 +1347,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             let summary = json!({
                                 "complete": scan.inv.complete,
                                 "pages": scan.inv.pages,
-                                "files": scan.file_count(),
+                                "files": scan.inv.file_count(),
                                 "usage": scan.usage,
                             });
                             std::fs::write(
@@ -1332,12 +1463,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }) {
                     call(&shell, "clearPreviews", &Value::Null);
                     review = None;
-                    let _ = cancel_waiting(&mut batches.waiting, &root);
-                    job_context_valid = false;
+                    let cancelled = cancel_waiting(&mut batches.waiting, &root);
+                    batches.context_valid = false;
                     if let Some(j) = batches.job.as_mut() {
                         j.stop = true;
                     }
                     batches.lookup = changes::TrashLookup::default();
+                    epoch.set(epoch.get() + 1);
+                    observations.borrow_mut().clear();
+                    call(&shell, "showEvidence", &json!([]));
                     scan.halt(MSG_CONTEXT_CHANGED);
                     scan.inv = inventory::Inventory::default();
                     scan.inv.error = Some(MSG_CONTEXT_CHANGED.into());
@@ -1350,7 +1484,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     trash.invalidate();
                     call(&shell, "invalidateContext", &Value::Null);
                     call(&shell, "showUsage", &Value::Null);
-                    publish_queue(&shell, batches.job.as_ref(), &batches.waiting);
+                    status = alert(cancelled.err().unwrap_or_else(|| MSG_CONTEXT_CHANGED.into()));
                     publish_inventory(&shell, &scan);
                     publish_trash(&shell, &trash);
                 }
@@ -1374,8 +1508,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 match scan.pending.remove(&request) {
                     // Optional quota figures: a failure here never invalidates the listing.
                     Some(Pending::Usage) => {
-                        let body = result.ok().filter(|r| r["status"] == 200).map(|mut r| r["body"].take());
-                        if let Some(body) = body.filter(Value::is_object) {
+                        if let Some(body) = page_body(result).ok().and_then(usage_summary) {
                             call(&shell, "showUsage", &body);
                             scan.usage = Some(body);
                         }
@@ -1428,12 +1561,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         } else if scan.running {
                             info(format!(
                                 "Finding your files… {} found.",
-                                scan.file_count()
+                                scan.inv.file_count()
                             ))
                         } else if scan.inv.complete {
                             info(format!(
                                 "Found {} files in {:.1} seconds.",
-                                scan.file_count(),
+                                scan.inv.file_count(),
                                 scan.started.map_or(0., |t| t.elapsed().as_secs_f64())
                             ))
                         } else {
@@ -1448,8 +1581,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     && generation == epoch.get()
                     && observations.borrow().len() < schema::LIMIT
                 {
+                    call(&shell, "appendEvidence", &json!(item));
                     observations.borrow_mut().push(item);
-                    call(&shell, "showEvidence", &json!(*observations.borrow()));
                     status = info(format!(
                         "{} troubleshooting entries recorded. Load your files separately to see the full list.",
                         observations.borrow().len()
@@ -1463,33 +1596,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let mut added = Vec::new();
                     let page = (|| -> Result<(), String> {
                         let value = result?;
-                        if value["status"] != 200 {
+                        if changes::browser_integer(&value["status"]) != Some(200) {
                             return Err(format!("Trash returned HTTP {}.", value["status"]));
                         }
-                        let body = &value["body"];
-                        let cursor = inventory::page_cursor(body)?;
-                        let items = body["items"].as_array().ok_or("Trash response changed")?;
-                        for item in items {
-                            if item["id"]
-                                .as_str()
-                                .is_some_and(|id| id.starts_with("libfile_"))
-                            {
-                                let row = inventory::parse_row(item)?;
-                                added.push(row.id.clone());
-                                trash.rows.insert(row.id.clone(), row);
-                            }
-                        }
+                        let (ids, cursor) = trash.accept(&value["body"])?;
+                        added = ids;
                         match cursor {
                             None => {
                                 trash.busy = false;
                                 trash.complete = true;
                             }
                             Some(c) => {
-                                if !trash.cursors.insert(c.clone()) || trash.cursors.len() >= 1000 {
-                                    return Err(
-                                        "Trash repeated a cursor or exceeded 1,000 pages.".into()
-                                    );
-                                }
                                 service::list_trash(
                                     &browser,
                                     session.as_ref().ok_or("Session unavailable")?,
@@ -1530,7 +1647,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         // justify sending more mutations while that ambiguity is resolved.
                         if http.is_none_or(|code|!(200..300).contains(&code)){j.stop=true;}
                         if let Some(s)=&session && let Err(e)=change_next(&browser,s,j,n,batches.lookup,&proxy,&root,&mut batches.journaled){status=alert(e);}
-                        publish_job(&shell,j,n,&mut batches.sent);
+                        if batches.context_valid { publish_job(&shell,j,n,&mut batches.sent); }
                     }else{
                         j.stop=true;let _=proxy.send_event(AppEvent::ChangeResult(n,id,Err("We could not check whether this file moved. Refresh Library and Trash before trying again.".into())));
                     }
@@ -1555,8 +1672,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     diagnostics::record(&root,"file_result",json!({"batch":n,"outcome":match state.as_str(){"verified"=>"verified","failed"=>"failed","uncertain"=>"uncertain",_=>"unrecognized"}}));
                     let trashing = j.action == changes::Action::Trash;
                     // Hints about cheaper confirmation reads apply to the files that follow.
-                    if job_context_valid {batches.lookup.learn(&value["lookup"]);}
-                    if state == "verified" && job_context_valid {
+                    if batches.context_valid {batches.lookup.learn(&value["lookup"]);}
+                    if state == "verified" && batches.context_valid {
                         let row = inventory::parse_row(&value["node"]).unwrap_or_else(|_| f.clone());
                         let (from, to) = if trashing { ("files", "trash") } else { ("trash", "files") };
                         patch_view(&shell, to, &[&row], &[], None);
@@ -1570,7 +1687,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         patch_view(&shell, from, &[], &[&f.id], None);
                     } else {
                         j.stop = true;
-                        if job_context_valid {
+                        if batches.context_valid {
                             block_file_change(&mut scan.inv, &mut trash.rows, &f.id);
                             for (view, rows) in [("files", &scan.inv.rows), ("trash", &trash.rows)] {
                                 if let Some(row) = rows.get(&f.id) {
@@ -1602,27 +1719,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     {
                         status = alert(e);
                     }
-                    if status.is_none() {
+                    if batches.context_valid && status.is_none() {
                         status = info(format!(
                             "{}: {} confirmed, {} left.",
                             if trashing { "Trash" } else { "Restore" },
-                            j.outcomes.iter().filter(|o| o.status == "verified").count(),
+                            j.outcomes.verified(),
                             j.remaining.len() + j.current.len()
                         ));
                     }
                     let finished = j.current.is_empty();
-                    let stopped = j.stop;
                     // Persist the final drained/skipped state once all in-flight checks finish.
-                    if finished && let Err(e) = journal(&root, j, n) {
+                    if finished && let Err(e) = finish_receipt(&root, j, n) {
                         status = alert(e);
                     }
+                    let stopped = j.stop;
                     // Show this batch's final result before a queued batch replaces it.
-                    publish_job(&shell, j, n, &mut batches.sent);
+                    if batches.context_valid { publish_job(&shell, j, n, &mut batches.sent); }
                     if finished && stopped {
                         let cancelled = batches.waiting.len();
                         if let Err(e) = cancel_waiting(&mut batches.waiting, &root) {
                             status = alert(e);
-                        } else if cancelled > 0 {
+                        } else if cancelled > 0 && !status.as_ref().is_some_and(|note| note.alert) {
                             status = info(format!(
                                 "Queue stopped; {cancelled} waiting batches cancelled. Unprocessed files are available again."
                             ));
@@ -1694,7 +1811,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 mod state_tests {
     use super::*;
     #[test]
+    fn final_receipt_error_stops_queue_promotion() {
+        let mut job = changes::Job {
+            action: changes::Action::Trash,
+            current: BTreeMap::new(),
+            remaining: VecDeque::new(),
+            confirmations: BTreeMap::new(),
+            requests_sent: 0,
+            outcomes: Default::default(),
+            stop: false,
+        };
+        // An existing file cannot contain a reports directory.
+        let invalid_root = std::env::current_exe().unwrap();
+        assert!(finish_receipt(&invalid_root, &mut job, 1).is_err());
+        assert!(job.stop);
+    }
+    #[test]
     fn receipts_preserve_each_outstanding_file() {
+        let receipt = |job: &changes::Job| {
+            serde_json::from_slice::<Value>(&job_receipt(job).unwrap()).unwrap()
+        };
         let row = |id| inventory::parse_row(&json!({"id":id,"name":"fixture.txt"})).unwrap();
         let mut job = changes::Job {
             action: changes::Action::Trash,
@@ -1705,10 +1841,10 @@ mod state_tests {
             remaining: VecDeque::new(),
             confirmations: BTreeMap::new(),
             requests_sent: 0,
-            outcomes: vec![],
+            outcomes: Default::default(),
             stop: false,
         };
-        assert_eq!(job_receipt(&job)["pending"].as_object().unwrap().len(), 2);
+        assert_eq!(receipt(&job)["pending"].as_object().unwrap().len(), 2);
         job.request_sent(
             "libfile_a",
             changes::Confirmation {
@@ -1722,13 +1858,13 @@ mod state_tests {
                 verifying: false,
             },
         );
-        let serialized = job_receipt(&job).to_string();
+        let serialized = receipt(&job).to_string();
         assert!(!serialized.contains("secret"));
-        assert_eq!(job_receipt(&job)["confirmations"][0]["sent"], 123);
+        assert_eq!(receipt(&job)["confirmations"][0]["sent"], 123);
         job.current.remove("libfile_b");
-        assert!(job_receipt(&job)["pending"].get("libfile_a").is_some());
+        assert!(receipt(&job)["pending"].get("libfile_a").is_some());
         job.current.clear();
-        assert!(job_receipt(&job)["pending"].is_null());
+        assert!(receipt(&job)["pending"].is_null());
     }
     #[test]
     fn progress_lists_a_bounded_number_of_pending_files() {
@@ -1739,7 +1875,7 @@ mod state_tests {
             remaining: VecDeque::new(),
             confirmations: BTreeMap::new(),
             requests_sent: 0,
-            outcomes: vec![],
+            outcomes: Default::default(),
             stop: false,
         };
         for i in 0..2000 {
@@ -1797,6 +1933,48 @@ mod state_tests {
         assert!(changes::eligible(&inv.rows["libfile_next"]));
     }
 
+    #[test]
+    fn display_eligibility_comes_from_native_rules() {
+        let mut row = inventory::parse_row(
+            &json!({"id":"libfile_a","name":"A","access_kind":"owned","file_id":"v1"}),
+        )
+        .unwrap();
+        assert!(!display_row(&row).action_blocked);
+        row.access = "shared".into();
+        assert!(display_row(&row).action_blocked && display_row(&row).native_only);
+        row.action_blocked = true;
+        assert!(display_row(&row).action_blocked && !display_row(&row).native_only);
+        let text = display_rows([&row].into_iter());
+        assert!(!text.contains("file_id"));
+    }
+    #[test]
+    fn trash_rejects_malformed_or_repeated_pages_without_partial_inserts() {
+        let mut trash = Trash::default();
+        let good = json!({"id":"libfile_good","name":"ok","trashed_at":"2026-12-01T00:00:00Z"});
+        for bad in [
+            json!(null),
+            json!({"id":""}),
+            json!({"id":"libfile_active","name":"active","trashed_at":null}),
+        ] {
+            assert!(
+                trash
+                    .accept(&json!({"items":[good,bad],"cursor":"next"}))
+                    .is_err()
+            );
+            assert!(trash.rows.is_empty() && trash.cursors.is_empty());
+        }
+        let page = json!({"items":[good,{"id":"libdir_dir"}],"cursor":"next"});
+        assert_eq!(trash.accept(&page).unwrap().0, ["libfile_good"]);
+        assert!(trash.accept(&page).is_err());
+        assert!(trash.accept(&json!({"items":[]})).is_err());
+        assert!(
+            trash
+                .accept(&json!({"items":[],"cursor":null}))
+                .unwrap()
+                .1
+                .is_none()
+        );
+    }
     #[test]
     fn account_change_cancels_pending_trash_and_discards_old_rows() {
         let row = inventory::parse_row(&json!({"id":"libfile_old","name":"old.png"})).unwrap();
@@ -1919,6 +2097,25 @@ mod state_tests {
     }
 
     #[test]
+    fn only_quota_fields_reach_inventory_summaries() {
+        let summary = usage_summary(json!({
+            "used_bytes":10, "allowed_bytes":200.0, "is_over_limit":false,
+            "account":"private", "extra":{"name":"private"}
+        }))
+        .unwrap();
+        assert_eq!(
+            summary,
+            json!({"used_bytes":10, "allowed_bytes":200.0, "is_over_limit":false})
+        );
+        assert_eq!(
+            usage_summary(
+                json!({"used_bytes":-1, "allowed_bytes":"private", "is_over_limit":"no"})
+            ),
+            Some(json!({}))
+        );
+        assert!(usage_summary(Value::Null).is_none());
+    }
+    #[test]
     fn listing_replies_are_classified_before_they_touch_the_inventory() {
         let reply = |v: Value| page_body(Ok(v));
         for code in [401, 403] {
@@ -1943,6 +2140,8 @@ mod state_tests {
         ));
         let body = reply(json!({"status":200,"body":{"items":[],"cursor":null}}));
         assert!(matches!(body, Ok(b) if b["items"].is_array() && b["cursor"].is_null()));
+        assert!(reply(json!({"status":200.0,"body":{}})).is_ok());
+        assert!(reply(json!({"status":200.5,"body":{}})).is_err());
     }
 
     #[test]
@@ -1991,6 +2190,7 @@ mod state_tests {
             "clearPreviews",
             "invalidateContext",
             "showEvidence",
+            "appendEvidence",
         ] {
             assert!(
                 html.contains(&format!("window.{callback} = ")),

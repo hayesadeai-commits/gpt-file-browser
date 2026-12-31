@@ -103,6 +103,6 @@ Ship `LICENSE`, this file, and the entire `third-party/` directory with distribu
 
 ## Maintaining this bundle
 
-Run `python scripts/generate_notices.py` after dependency or Rust toolchain updates. Run `python scripts/generate_notices.py --check` to verify the checked-in bundle. Cargo metadata uses the local cache; the script fetches the pinned WebView2 upstream license and official NuGet license page. It stops if the pinned WebView2 version/revision changes and needs review.
+Run `python scripts/generate_notices.py --check --offline` to check the bundle against cached dependencies, the installed Rust toolchain and the preserved WebView2 texts. Omitting `--offline` retrieves the pinned upstream license and official NuGet license page. After dependency or toolchain changes, review the WebView2 revisions and digests, then run `python scripts/generate_notices.py` to regenerate the bundle.
 
 The [manifest](third-party/manifest.json) records exact versions, public provenance URLs, the Cargo.lock digest, and every notice digest. Public upstream copyright-holder names/emails are intentional legal attributions, not local user/session data.

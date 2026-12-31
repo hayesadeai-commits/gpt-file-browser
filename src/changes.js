@@ -1,8 +1,8 @@
 /**
  * Preflight and one mutation (send phase), independent readback (verify phase),
  * or the full sequential sequence for restore. Verification cannot issue a mutation.
- * Runs inside the signed-in ChatGPT page. changes.rs fills in the two placeholders
- * below (the preflight function from preflight.js, then the request data) and awaits
+ * Runs inside the signed-in ChatGPT page. changes.rs inserts the bounded reader,
+ * the preflight function from preflight.js, then the request data, and awaits
  * the returned promise. Each placeholder must appear exactly once, in code, never in a
  * comment: request data contains file names and is only safe where a JSON value is.
  *
@@ -16,6 +16,7 @@
  */
 (async () => {
   if (location.origin !== 'https://chatgpt.com') throw Error('Sign-in required');
+  const readJson = __READ_JSON__;
   const a = __ARGS__, f = a.file, trashing = a.action === 'trash';
   const base = '/backend-api/files/library/files/' + encodeURIComponent(f.id);
   const headers = {Authorization: a.authorization};
@@ -23,16 +24,33 @@
   /** One authenticated request with a 30-second limit. A non-JSON body is returned as null. */
   async function req(url, method = 'GET', body) {
     const h = {...headers};
-    if (body) h['Content-Type'] = 'application/json';
-    const r = await fetch(url, {method, credentials: 'include', headers: h, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(30000)});
-    let b = null;
-    try { b = await r.json(); } catch {}
-    return {status: r.status, body: b};
+    if (body) {
+      h['Content-Type'] = 'application/json';
+      h['X-GPT-File-Browser'] = '1'; // Listing reads cannot establish a native session.
+    }
+    const r = await fetch(url, {method, credentials: 'include', redirect: 'error', headers: h, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(30000)});
+    // A mutation's body is never evidence. Its status and independent readback are enough.
+    if (method !== 'GET' && !body) {
+      try { await r.body?.cancel(); } catch {}
+      return {status: r.status};
+    }
+    return {status: r.status, body: await readJson(r)};
   }
   const isTrashed = n => n && n.trashed_at != null;
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   /** One page of the dedicated Trash listing. 50 is the page size ChatGPT's own client uses. */
   const trashPage = (cursor, filter) => req('/backend-api/files/library', 'POST', {limit: 50, cursor, trashed_only: true, include_hidden_files: true, ...filter});
+  const validPage = r => r.status === 200 && Array.isArray(r.body?.items)
+    && (r.body.cursor === null || typeof r.body.cursor === 'string')
+    && r.body.items.every(n => typeof n?.id === 'string' && n.id);
+  // All three readback paths use the same clock-skew allowance. A restore preflight
+  // can legitimately find a much older Trash entry.
+  const skew = 120000;
+  const stamped = (n, since) => {
+    if (typeof n?.trashed_at !== 'string') return false;
+    const stamp = Date.parse(n.trashed_at);
+    return stamp >= since && stamp <= Date.now() + skew;
+  };
 
   // true = works here, false = does not, null = not yet known. Reported back with every
   // result so the next file can skip what is known not to work.
@@ -42,23 +60,23 @@
   // Normal node lookup excludes trashed files, so the complete answer is the Trash listing
   // itself. Reading all of it costs one request per 50 trashed files; it is the fallback.
   // The page bound matches the Trash browser; repeated/malformed cursors fail closed.
-  async function walkTrash() {
+  async function walkTrash(since = -Infinity) {
     let cursor = null;
     const seen = new Set();
     for (let page = 0; page < 1000; page++) {
       const r = await trashPage(cursor);
-      if (r.status !== 200 || !Array.isArray(r.body?.items) || !Object.hasOwn(r.body, 'cursor') || !(r.body.cursor === null || typeof r.body.cursor === 'string')) {
+      if (!validPage(r)) {
         trashProblem = 'Trash response could not be verified (HTTP ' + r.status + ').';
         return null;
       }
-      const match = r.body.items.find(n => n.id === f.id);
-      if (match) return match;
       cursor = r.body.cursor;
-      if (!cursor) return null;
       if (seen.has(cursor)) {
         trashProblem = 'ChatGPT sent the same part of Trash twice, so we could not finish checking it.';
         return null;
       }
+      const match = r.body.items.find(n => n.id === f.id && stamped(n, since));
+      if (match) return match;
+      if (!cursor) return null;
       seen.add(cursor);
     }
     trashProblem = 'Trash is too large to check in one go. No more files were changed.';
@@ -71,20 +89,18 @@
   const QUICK = {by_id: () => ({allowlist_ids: [f.id]}), by_name: () => ({q: f.name})};
   const QUICK_ROUNDS = 4;
   /** Ask Trash for this file with one filter. With `since`, an entry trashed before that
-   * time is ignored: only an entry stamped by this request is evidence that it worked. */
+   * time is ignored. A recent timestamp is a consistency check on the readback. */
   async function quickFind(kind, since) {
     let r;
     try { r = await trashPage(null, QUICK[kind]()); } catch { return null; }
-    if (r.status !== 200 || !Array.isArray(r.body?.items)) {
+    if (!validPage(r)) {
       // The filter itself was refused; anything else (throttling, an outage) says nothing.
       if ([400, 404, 405, 422].includes(r.status)) lookup[kind] = false;
       return null;
     }
     // An ID filter that returns other files was ignored by the service.
     if (kind === 'by_id' && r.body.items.some(n => n?.id !== f.id)) lookup[kind] = false;
-    const match = r.body.items.find(n => n?.id === f.id && isTrashed(n));
-    if (!match || (since != null && !(Date.parse(match.trashed_at) >= since))) return null;
-    return match;
+    return r.body.items.find(n => n.id === f.id && stamped(n, since ?? -Infinity)) || null;
   }
   /** The quick lookups worth trying: the ones proven to work, otherwise the untested ones. */
   function quickKinds() {
@@ -171,17 +187,22 @@
   let after = null;
   /** The file's own node, if it shows the state this request was meant to produce. */
   async function readNode() {
-    try { after = await req(base + '/node'); } catch {}
+    try { after = await req(base + '/node'); } catch { after = null; }
     const shows = after?.status === 200 && after.body?.id === f.id && Object.hasOwn(after.body, 'trashed_at')
-      && (trashing ? isTrashed(after.body) : !isTrashed(after.body));
+      && (trashing ? stamped(after.body, sent - skew) : after.body.trashed_at === null);
     return shows ? after.body : null;
   }
   if (!trashing) {
-    const node = await readNode();
-    if (node) return verified(node);
+    // Restored nodes may briefly remain missing or still appear trashed.
+    // Repeat only the GET, never the restore request.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt) await pause(750);
+      const node = await readNode();
+      if (node) return verified(node);
+      if (after && ![200, 404, 502, 503, 504].includes(after.status)) break;
+    }
   } else {
-    // Quick evidence must be stamped by this request, allowing for clock differences.
-    const since = sent - 120000;
+    const since = sent - skew;
     const quickTried = new Set();
     const askNode = async () => {
       const node = await readNode();
@@ -208,17 +229,20 @@
     for (let attempt = 0; attempt < 3; attempt++) {
       if (attempt) await pause(750);
       let match = null;
-      try { match = await walkTrash(); } catch {}
-      if (match && isTrashed(match)) {
+      try { match = await walkTrash(since); } catch {}
+      if (match) {
         await settleQuick(quickTried, since).catch(() => {});
         noteNode();
         return verified(match);
       }
+      if (trashProblem) break;
     }
   }
-  if (mutation && mutation.status >= 400 && after?.status === 200 && after.body?.id === f.id && (trashing ? !isTrashed(after.body) : isTrashed(after.body))) {
+  if (mutation && mutation.status >= 400 && after?.status === 200 && after.body?.id === f.id
+      && (trashing ? after.body.trashed_at === null : stamped(after.body, -Infinity))) {
     return {status: 'failed', message: 'Service rejected the change (HTTP ' + mutation.status + '). File state is unchanged.', lookup};
   }
   // Preserve ambiguity so the coordinator blocks this file instead of risking a duplicate action.
-  return {status: 'uncertain', message: 'The request was sent, but its result could not be verified' + (mutation ? ' (HTTP ' + mutation.status + ')' : '') + '. The file may already be in Trash. ' + (trashProblem || '') + ' The batch stopped; refresh Library and Trash before trying again.', lookup};
+  const destination = trashing ? 'in Trash' : 'back in your Library';
+  return {status: 'uncertain', message: 'The request was sent, but its result could not be verified' + (mutation ? ' (HTTP ' + mutation.status + ')' : '') + '. The file may already be ' + destination + '. ' + (trashProblem || '') + ' The batch stopped. Refresh Library and Trash before trying again.', lookup};
 })()

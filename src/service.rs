@@ -24,17 +24,13 @@ pub struct Session {
 /// GET /library/nodes. Both carry the same session headers. Never learn credentials
 /// from unrelated routes or hosts, and never inherit a POST search/filter body.
 pub fn observed_listing_context(method: &str, raw: &str) -> Option<String> {
-    let mut url = url::Url::parse(raw).ok()?;
+    let url = url::Url::parse(raw).ok()?;
     if url.origin().ascii_serialization() != "https://chatgpt.com" {
         return None;
     }
     match (method, url.path()) {
-        ("GET", "/backend-api/files/library/nodes") => Some(url.into()),
-        ("POST", "/backend-api/files/library") => {
-            url.set_path("/backend-api/files/library/nodes");
-            url.set_query(None);
-            url.set_fragment(None);
-            Some(url.into())
+        ("GET", "/backend-api/files/library/nodes") | ("POST", "/backend-api/files/library") => {
+            Some("https://chatgpt.com/backend-api/files/library/nodes".into())
         }
         _ => None,
     }
@@ -47,38 +43,16 @@ impl Session {
     /// `limit` requests a larger page than the service default; `None` omits it.
     pub fn page_url(&self, task: &PageTask, limit: Option<u32>) -> Result<String, String> {
         let mut u = url::Url::parse(&self.url).map_err(|_| "Invalid service URL")?;
-        if u.scheme() != "https"
-            || u.host_str() != Some("chatgpt.com")
+        if u.origin().ascii_serialization() != "https://chatgpt.com"
             || u.path() != "/backend-api/files/library/nodes"
         {
             return Err("Unexpected service endpoint".into());
         }
-        let pairs: Vec<_> = u
-            .query_pairs()
-            .filter(|(k, _)| {
-                ![
-                    "cursor",
-                    "limit",
-                    "parent_directory_id",
-                    "include_hidden_files",
-                    "include_files",
-                    "include_provider_roots",
-                    "include_onedrive",
-                    "q",
-                    "source",
-                    "categories",
-                    "categories[]",
-                ]
-                .contains(&k.as_ref())
-            })
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
+        // The browser can introduce new filters. Build every query from scratch.
         u.set_query(None);
+        u.set_fragment(None);
         {
             let mut q = u.query_pairs_mut();
-            for (k, v) in pairs {
-                q.append_pair(&k, &v);
-            }
             q.append_pair("include_hidden_files", "true");
             q.append_pair(
                 "include_files",
@@ -139,7 +113,7 @@ pub fn get(
     request: u64,
     proxy: EventLoopProxy<AppEvent>,
 ) -> Result<(), String> {
-    read(view, session, url, None, slim, request, proxy)
+    read(view, session, url, None, slim, Reply::Scan(request), proxy)
 }
 
 /// The global POST file listing and folder-only GET traversal share the same
@@ -160,13 +134,18 @@ pub fn list_page(
             "https://chatgpt.com/backend-api/files/library",
             Some(body),
             true,
-            request,
+            Reply::Scan(request),
             proxy,
         )
     } else {
         let url = session.page_url(task, limit)?;
-        read(view, session, &url, None, true, request, proxy)
+        read(view, session, &url, None, true, Reply::Scan(request), proxy)
     }
+}
+
+enum Reply {
+    Scan(u64),
+    Trash(u64),
 }
 
 fn read(
@@ -175,7 +154,7 @@ fn read(
     url: &str,
     body: Option<serde_json::Value>,
     slim: bool,
-    request: u64,
+    reply: Reply,
     proxy: EventLoopProxy<AppEvent>,
 ) -> Result<(), String> {
     if !view
@@ -199,55 +178,15 @@ fn read(
     }
     let fields = slim.then_some(crate::inventory::ROW_FIELDS);
     let args = serde_json::json!({"url":url,"authorization":session.authorization,"account":session.account,"fields":fields,"body":body});
-    let script = format!(
-        r#"(async()=>{{
-      if(location.origin!=='https://chatgpt.com')throw new Error('Sign-in required');
-      const a={args},headers={{Authorization:a.authorization}};
-      if(a.account)headers['ChatGPT-Account-ID']=a.account;
-      if(a.body)headers['Content-Type']='application/json';
-      const pick=item=>{{if(item===null||typeof item!=='object')return item;const out={{}};for(const k of a.fields)if(k in item)out[k]=item[k];return out}};
-      for(let attempt=0;;attempt++){{
-        const c=new AbortController(),t=setTimeout(()=>c.abort(),30000);
-        try{{
-          const r=await fetch(a.url,{{method:a.body?'POST':'GET',credentials:'include',headers,body:a.body?JSON.stringify(a.body):undefined,signal:c.signal}});
-          // Throttling and gateway errors are transient; back off briefly instead of failing the scan.
-          if([429,502,503,504].includes(r.status)&&attempt<3){{
-            const wait=Math.min(Number(r.headers.get('retry-after'))*1000||500*2**attempt,8000);
-            try{{await r.body?.cancel()}}catch{{}}
-            await new Promise(done=>setTimeout(done,wait));
-            continue;
-          }}
-          const text=await r.text();
-          if(text.length>2097152)throw new Error('Listing response too large');
-          // A non-JSON error page still reports its HTTP status to the coordinator.
-          let body=null;try{{body=JSON.parse(text)}}catch{{}}
-          if(a.fields&&body&&Array.isArray(body.items))body={{items:body.items.map(pick),cursor:body.cursor}};
-          return {{status:r.status,body}};
-        }}finally{{clearTimeout(t)}}
-      }}
-    }})()"#
-    );
-    let params = serde_json::json!({"expression":script,"awaitPromise":true,"returnByValue":true});
-    let callback =
-        CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, output| {
-            let parsed = evaluated(
-                result,
-                output,
-                "Request failed or timed out. Refresh ChatGPT and retry.",
-            );
-            let _ = proxy.send_event(AppEvent::ApiResult(request, parsed));
-            Ok(())
-        }));
-    // SAFETY: the WebView COM interface is used on its owning UI thread; the generated
-    // completion handler owns its captured callback state for asynchronous completion.
-    unsafe {
-        view.webview().CallDevToolsProtocolMethod(
-            w!("Runtime.evaluate"),
-            &HSTRING::from(params.to_string()),
-            &callback,
-        )
-    }
-    .map_err(|_| "Could not start request".into())
+    let script = include_str!("listing.js")
+        .replacen("__READ_JSON__", include_str!("read_json.js"), 1)
+        .replacen("__ARGS__", &args.to_string(), 1);
+    evaluate_json(view, script, move |result| {
+        let _ = proxy.send_event(match reply {
+            Reply::Scan(request) => AppEvent::ApiResult(request, result),
+            Reply::Trash(generation) => AppEvent::TrashResult(generation, result),
+        });
+    })
 }
 
 /// Evaluate an app-owned async script and invoke done with its JSON return value.
@@ -294,7 +233,9 @@ pub fn compare_listings(
         None,
     )?;
     let args = serde_json::json!({"url":url,"authorization":session.authorization,"account":session.account});
-    let script = include_str!("listing_probe.js").replacen("__PROBE_ARGS__", &args.to_string(), 1);
+    let script = include_str!("listing_probe.js")
+        .replacen("__READ_JSON__", include_str!("read_json.js"), 1)
+        .replacen("__PROBE_ARGS__", &args.to_string(), 1);
     evaluate_json(view, script, move |result| {
         let _ = proxy.send_event(AppEvent::ListingComparison(result));
     })
@@ -309,13 +250,16 @@ pub fn list_trash(
     generation: u64,
     proxy: EventLoopProxy<AppEvent>,
 ) -> Result<(), String> {
-    let args = serde_json::json!({"authorization":session.authorization,"account":session.account,"cursor":cursor});
-    let script = format!(
-        r#"(async()=>{{if(location.origin!=='https://chatgpt.com')throw Error('Sign in required');const a={args};const headers={{Authorization:a.authorization,'Content-Type':'application/json'}};if(a.account)headers['ChatGPT-Account-ID']=a.account;const r=await fetch('/backend-api/files/library',{{method:'POST',credentials:'include',headers,body:JSON.stringify({{limit:50,cursor:a.cursor,trashed_only:true,include_hidden_files:true}}),signal:AbortSignal.timeout(30000)}});return {{status:r.status,body:await r.json()}}}})()"#
-    );
-    evaluate_json(view, script, move |r| {
-        let _ = proxy.send_event(AppEvent::TrashResult(generation, r));
-    })
+    let body = serde_json::json!({"limit":50,"cursor":cursor,"trashed_only":true,"include_hidden_files":true});
+    read(
+        view,
+        session,
+        "https://chatgpt.com/backend-api/files/library",
+        Some(body),
+        true,
+        Reply::Trash(generation),
+        proxy,
+    )
 }
 
 #[cfg(test)]
@@ -373,7 +317,7 @@ mod tests {
     }
     #[test]
     fn full_scan_cannot_inherit_native_search_or_type_filters() {
-        let s=Session{url:"https://chatgpt.com/backend-api/files/library/nodes?entry_surface=spaces&q=secret&categories=image&source=uploaded&include_files=false&include_hidden_files=false".into(),authorization:"not-exported".into(),account:None};
+        let s=Session{url:"https://chatgpt.com/backend-api/files/library/nodes?entry_surface=spaces&q=secret&categories=image&source=uploaded&include_files=false&include_hidden_files=false&trashed_only=true&unknown_filter=secret".into(),authorization:"not-exported".into(),account:None};
         let url = s
             .page_url(
                 &PageTask {
@@ -389,6 +333,8 @@ mod tests {
         assert!(!q.contains_key("q"));
         assert!(!q.contains_key("categories"));
         assert!(!q.contains_key("source"));
+        assert!(!q.contains_key("trashed_only"));
+        assert!(!q.contains_key("unknown_filter"));
         assert_eq!(q["include_files"], "true");
         assert_eq!(q["include_hidden_files"], "true");
         assert_eq!(q["cursor"], "a&b=c");

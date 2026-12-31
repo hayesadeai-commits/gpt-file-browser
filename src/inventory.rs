@@ -80,6 +80,11 @@ pub struct Inventory {
 }
 
 impl Inventory {
+    /// Each discovered folder has exactly one row. Verified moves only change files.
+    pub fn file_count(&self) -> usize {
+        self.rows.len() - self.folders.len()
+    }
+
     /// Begin an incomplete scan with a single root request.
     pub fn start() -> Self {
         let mut s = Self::default();
@@ -149,15 +154,7 @@ impl Inventory {
             .get("items")
             .and_then(Value::as_array)
             .ok_or("ChatGPT returned an unexpected file list. Please refresh and try again.")?;
-        if !body
-            .get("cursor")
-            .is_some_and(|v| v.is_null() || v.is_string())
-        {
-            return Err(
-                "ChatGPT did not tell us whether more files remain. Please refresh and try again."
-                    .into(),
-            );
-        }
+        let cursor = page_cursor(body)?;
         for item in items {
             let id = item.get("id").and_then(Value::as_str).ok_or(
                 "ChatGPT returned a file we could not identify. Please refresh and try again.",
@@ -196,15 +193,11 @@ impl Inventory {
                 });
             }
         }
-        if let Some(c) = body
-            .get("cursor")
-            .and_then(Value::as_str)
-            .filter(|c| !c.is_empty())
-        {
+        if let Some(c) = cursor {
             self.queue.push_front(PageTask {
                 scope: task.scope,
                 parent: task.parent.clone(),
-                cursor: Some(c.into()),
+                cursor: Some(c),
             });
         }
         self.pages += 1;
@@ -230,6 +223,7 @@ pub fn parse_row(item: &Value) -> Result<FileRow, String> {
     let id = item.get("id").and_then(Value::as_str).ok_or("Missing ID")?;
     let name = item
         .get("name")
+        .filter(|v| !v.is_null())
         .or_else(|| item.get("file_name"))
         .and_then(Value::as_str)
         .ok_or("Missing filename")?;
@@ -249,6 +243,7 @@ pub fn parse_row(item: &Value) -> Result<FileRow, String> {
             .into(),
         parent: item
             .get("parent_directory_id")
+            .filter(|v| !v.is_null())
             .or_else(|| item.get("directory_id"))
             .and_then(Value::as_str)
             .unwrap_or("")
@@ -376,6 +371,20 @@ mod tests {
         assert!(inv.next().unwrap().is_none());
         assert!(inv.complete);
         assert_eq!(inv.rows.len(), 3);
+        assert_eq!(inv.file_count(), 2);
+        inv.rows.remove("libfile_a");
+        assert_eq!(inv.file_count(), 1);
+    }
+    #[test]
+    fn nullable_aliases_match_browser_preflight() {
+        let row = parse_row(&json!({
+            "id":"libfile_a", "name":null, "file_name":"A",
+            "parent_directory_id":null, "directory_id":"libdir_parent"
+        }))
+        .unwrap();
+        assert_eq!(row.name, "A");
+        assert_eq!(row.parent, "libdir_parent");
+        assert!(row.bytes.is_none());
     }
     #[test]
     fn folders_overlap_but_completion_waits_for_every_response() {

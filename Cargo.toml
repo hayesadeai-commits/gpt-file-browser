@@ -7,7 +7,9 @@ description = "Unofficial Windows desktop file manager for ChatGPT Library and s
 repository = "https://github.com/hayesadeai-commits/gpt-file-browser"
 keywords = ["chatgpt", "file-manager", "windows", "webview2", "storage"]
 categories = ["gui", "filesystem"]
-include = ["Cargo.toml", "Cargo.lock", ".gitattributes", "build.rs", "README.md", "VALIDATION.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "third-party/**", "scripts/generate_notices.py", "src/**", "tests/**"]
+# Anchor every pattern at the package root. A bare filename also matches old
+# distributions in ignored staging and cleanup directories.
+include = ["/Cargo.toml", "/Cargo.lock", "/.gitattributes", "/build.rs", "/README.md", "/VALIDATION.md", "/LICENSE", "/THIRD_PARTY_NOTICES.md", "/third-party/**", "/scripts/generate_notices.py", "/src/**", "/tests/**"]
 
 # WebView2 stays in-process; no external automation server or API key is required.
 [dependencies]

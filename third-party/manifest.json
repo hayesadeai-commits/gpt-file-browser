@@ -1,6 +1,6 @@
 {
   "target": "x86_64-pc-windows-msvc",
-  "cargo_lock_sha256": "0d47c6fa8eda0742d17e3a44ef56cd6ed5a46370a6411ecce55312ce30c20e1d",
+  "cargo_lock_sha256": "d86e6c6d5202713a8a40abe76ec520b481b675c3b73006a5bb0f6397d601fb3a",
   "rust_toolchain": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
   "components": [
     {

@@ -192,7 +192,9 @@ The Windows startup smoke test also checks the actual window frame against the m
 
 ## Windows release package
 
-The 1.0.2 release package was assembled from an explicit allowlist: the path-remapped Windows executable, README, validation summary, MIT license, third-party notices and bundled license texts. Browser profiles, logs, settings, receipts, build caches and Git metadata are excluded. The package version in Cargo also sets the file and product versions shown by Windows.
+The 1.0.3 Windows x64 ZIP contains the path-remapped executable, README, validation summary, MIT license, third-party notices and bundled license texts. Browser profiles, logs, settings, receipts, build caches and Git metadata are excluded. The package version in Cargo also sets the file and product versions shown by Windows.
+
+To check the release, compare the result of `Get-FileHash .\GPT-File-Browser-1.0.3-windows-x64.zip -Algorithm SHA256` with the value in `SHA256SUMS.txt` on the [1.0.3 release page](https://github.com/hayesadeai-commits/gpt-file-browser/releases/tag/v1.0.3).
 
 ## Browser activity while the file list is open
 

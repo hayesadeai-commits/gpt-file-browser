@@ -6,7 +6,7 @@ Download the portable Windows x64 app from [GitHub Releases](https://github.com/
 
 This is an independent project, not affiliated with or endorsed by OpenAI. It uses your signed-in ChatGPT browser session, not an OpenAI API key. Service changes may require updates; see [validation coverage and limitations](VALIDATION.md).
 
-The source tree includes fixes since the published 1.0.2 package. The [validation record](VALIDATION.md) separates local checks from earlier live-service results.
+[Version 1.0.3](https://github.com/hayesadeai-commits/gpt-file-browser/releases/tag/v1.0.3) makes large selections and batch updates faster, tightens Trash verification and keeps account changes separate. See the [validation record](VALIDATION.md) for local checks and earlier live-service results.
 
 ## Open and use
 
